@@ -1,4 +1,96 @@
 from unittest.mock import AsyncMock
+import pytest
+
+
+@pytest.mark.parametrize(("method", "path", "payload", "permission"), [
+    ("get", "/models", None, "models.read"),
+    ("get", "/model", None, "models.read"),
+    ("get", "/settings/models", None, "models.read"),
+    ("post", "/settings/models", {"model_name": "org/model", "task": "llm"}, "models.add"),
+    ("put", "/settings/models/default", {"model_id": "test"}, "models.write"),
+    ("put", "/settings/models/decision", {"model_id": "test"}, "models.write"),
+    ("post", "/chat", {"conversation_messages": [{"role": "user", "content": "Hello"}], "max_tokens": 10}, "models.execute"),
+    ("get", "/settings/system-prompts", None, "system_prompt.read"),
+    ("post", "/settings/system-prompts", {"name": "Test", "content": "Text"}, "system_prompt.add"),
+    ("put", "/settings/system-prompts/test", {"name": "Test", "content": "Text"}, "system_prompt.write"),
+    ("delete", "/settings/system-prompts/test", None, "system_prompt.remove"),
+    ("get", "/settings/web-access", None, "web_access.read"),
+])
+def test_permissions_are_enforced_before_actions(test_client, method, path, payload, permission):
+    from app.server import app, require_user
+    app.dependency_overrides[require_user] = lambda: {"id": 7, "role": "standard", "permissions": []}
+    try:
+        response = test_client.request(method, path, json=payload)
+        assert response.status_code == 403
+        assert response.json()["detail"] == f"Permission required: {permission}"
+    finally:
+        app.dependency_overrides.pop(require_user, None)
+
+
+def test_access_role_administration_requires_admin(authenticated_client):
+    assert authenticated_client.get("/admin/access-roles").status_code == 403
+    assert authenticated_client.post("/admin/access-roles", json={"name": "test", "permissions": []}).status_code == 403
+    assert authenticated_client.put("/admin/users/7/access-roles", json={"role_ids": []}).status_code == 403
+    assert authenticated_client.get("/admin/web-write-requests").status_code == 403
+    assert authenticated_client.put("/admin/web-write-requests/1", json={"decision": "approved"}).status_code == 403
+    assert authenticated_client.get("/admin/web-write-audit").status_code == 403
+
+
+def test_web_write_request_requires_acknowledgment_and_uses_session_user(authenticated_client, mocker):
+    create = mocker.patch("app.server.submit_web_write_request", return_value={"id": 3, "status": "pending"})
+    assert authenticated_client.post("/auth/web-write-request", json={"acknowledged": False}).status_code == 422
+    assert authenticated_client.post("/auth/web-write-request", json={"acknowledged": "true"}).status_code == 422
+    create.assert_not_awaited()
+    response = authenticated_client.post("/auth/web-write-request", json={"acknowledged": True, "user_id": 99})
+    assert response.status_code == 201
+    create.assert_awaited_once_with(7)
+
+
+def test_web_write_request_surfaces_profile_requirements(authenticated_client, mocker):
+    mocker.patch("app.server.submit_web_write_request", side_effect=ValueError("Complete your profile."))
+    response = authenticated_client.post("/auth/web-write-request", json={"acknowledged": True})
+    assert response.status_code == 409
+    assert response.json()["detail"] == "Complete your profile."
+
+
+def test_admin_can_review_web_write_requests_and_read_audit(admin_client, mocker):
+    review = mocker.patch("app.server.review_web_write_request", return_value={"id": 3, "status": "approved"})
+    mocker.patch("app.server.list_web_write_audit", return_value=[{
+        "username": "member", "model_name": "model", "destination": "https://example.com/",
+        "request_data": {"body": "test"}, "status": "sent",
+    }])
+    response = admin_client.put("/admin/web-write-requests/3", json={"decision": "approved"})
+    assert response.status_code == 200
+    review.assert_awaited_once_with(3, 1, "approved")
+    response = admin_client.get("/admin/web-write-audit")
+    assert response.status_code == 200
+    assert response.json()["entries"][0]["request_data"] == {"body": "test"}
+
+
+def test_web_opt_in_requires_web_read_permission(test_client, mocker):
+    from app.server import app, require_user
+    app.dependency_overrides[require_user] = lambda: {"id": 7, "role": "standard", "permissions": ["models.execute"]}
+    load = mocker.patch("app.server.get_web_rules")
+    try:
+        response = test_client.post("/chat", json={
+            "conversation_messages": [{"role": "user", "content": "Apollo 11"}],
+            "max_tokens": 10, "allow_web": True,
+        })
+        assert response.status_code == 403
+        load.assert_not_awaited()
+    finally:
+        app.dependency_overrides.pop(require_user, None)
+
+
+def test_permission_revocation_applies_to_existing_session(test_client, mocker):
+    permissions = ["models.read"]
+    mocker.patch("app.server.get_session_user", return_value={"id": 7, "role": "standard"})
+    mocker.patch("app.server.get_permissions", side_effect=lambda _user_id: list(permissions))
+    mocker.patch("app.server.get_available_models", return_value=[])
+    test_client.cookies.set("chatqna_session", "test-token")
+    assert test_client.get("/models").status_code == 200
+    permissions.clear()
+    assert test_client.get("/models").status_code == 403
 
 
 def test_query_chain_successful_response(authenticated_client, mocker):
@@ -52,6 +144,7 @@ def test_query_chain_passes_opt_in_web_search(authenticated_client, mocker):
     rules = [
         {"kind": "phrase", "effect": "allow", "value": "Apollo 11"},
         {"kind": "url", "effect": "allow", "value": "https://example.com/"},
+        {"kind": "phrase", "effect": "deny", "value": "secret"},
     ]
     load = mocker.patch("app.server.get_web_rules", return_value=rules)
     response = authenticated_client.post("/chat", json={
@@ -60,25 +153,29 @@ def test_query_chain_passes_opt_in_web_search(authenticated_client, mocker):
         "allow_web": True,
     })
     assert response.status_code == 200
-    assert process_chunks.call_args.args[4] == "Apollo 11"
+    assert process_chunks.call_args.args[4] == "Tell me about Apollo 11"
     assert process_chunks.call_args.args[5] == rules
     load.assert_awaited_once_with(7)
 
     invalid = authenticated_client.post("/chat", json={
-        "conversation_messages": [{"role": "user", "content": "Question"}],
+        "conversation_messages": [{"role": "user", "content": "Question secret"}],
         "max_tokens": 512,
         "allow_web": True,
     })
     assert invalid.status_code == 422
 
 def test_web_rules_are_scoped_to_authenticated_user(authenticated_client, mocker):
-    rules = [{"kind": "url", "effect": "allow", "value": "https://example.com/"}]
+    rules = [{"kind": "url", "effect": "allow", "value": "https://example.com/", "access": "write"}]
     get_rules = mocker.patch("app.server.get_web_rules", return_value=rules)
     save_rules = mocker.patch("app.server.save_web_rules", return_value=rules)
     assert authenticated_client.get("/settings/web-access").json() == {"rules": rules}
     assert authenticated_client.put("/settings/web-access", json={"rules": rules}).json() == {"rules": rules}
     get_rules.assert_awaited_once_with(7)
-    save_rules.assert_awaited_once_with(7, rules)
+    save_rules.assert_awaited_once_with(7, rules, can_add=True, can_remove=True)
+    legacy_rule = {key: value for key, value in rules[0].items() if key != "access"}
+    assert authenticated_client.put("/settings/web-access", json={"rules": [legacy_rule]}).status_code == 200
+    save_rules.assert_awaited_with(7, [{**legacy_rule, "access": "read"}], can_add=True, can_remove=True)
+    assert authenticated_client.put("/settings/web-access", json={"rules": [{**legacy_rule, "access": "other"}]}).status_code == 422
 
 def test_query_chain_uses_conversation_model(authenticated_client, mocker):
     payload = {
@@ -341,6 +438,33 @@ def test_admin_cannot_remove_default_model(admin_client, mocker):
     remove_from_disk.assert_not_awaited()
 
 
+def test_admin_cannot_remove_active_decision_model(admin_client, mocker):
+    mocker.patch(
+        "app.server.get_managed_model_for_removal",
+        return_value={
+            "id": "decision-model",
+            "model_name": "org/model",
+            "task": "llm",
+            "backend": "ovms",
+            "artifact_location": "int8/org/model",
+            "status": "ready",
+            "is_default": False,
+            "is_decision_model": True,
+        },
+    )
+    begin_removal = mocker.patch("app.server.begin_managed_model_removal")
+    remove_from_disk = mocker.patch("app.server._call_model_download")
+
+    response = admin_client.request(
+        "DELETE", "/settings/models", json={"model_id": "decision-model"}
+    )
+
+    assert response.status_code == 409
+    assert response.json()["detail"] == "Clear the decision model before removing it."
+    begin_removal.assert_not_awaited()
+    remove_from_disk.assert_not_awaited()
+
+
 def test_standard_user_cannot_remove_models(authenticated_client):
     response = authenticated_client.request(
         "DELETE", "/settings/models", json={"model_id": "installed-model"}
@@ -350,10 +474,11 @@ def test_standard_user_cannot_remove_models(authenticated_client):
 
 
 def test_register_account(test_client, mocker):
-    user = {"id": 7, "username": "new-user"}
+    user = {"id": 7, "username": "new-user", "role": "standard"}
     mocker.patch("app.server.ensure_service_setup")
     create_account = mocker.patch("app.server.create_account", return_value=user)
     mocker.patch("app.server.create_session", return_value="session-token")
+    mocker.patch("app.server.get_permissions", return_value=["models.read"])
 
     response = test_client.post(
         "/auth/register",
@@ -445,10 +570,11 @@ def test_login_account_rejects_invalid_credentials(test_client, mocker):
     assert response.status_code == 401
 
 def test_login_account_sets_session_cookie(test_client, mocker):
-    user = {"id": 7, "username": "existing-user"}
+    user = {"id": 7, "username": "existing-user", "role": "standard"}
     mocker.patch("app.server.ensure_service_setup")
     mocker.patch("app.server.authenticate_account", return_value=user)
     mocker.patch("app.server.create_session", return_value="session-token")
+    mocker.patch("app.server.get_permissions", return_value=["models.read"])
 
     response = test_client.post(
         "/auth/login",
@@ -464,7 +590,7 @@ def test_login_account_accepts_short_existing_password(test_client, mocker):
     mocker.patch("app.server.ensure_service_setup")
     authenticate = mocker.patch(
         "app.server.authenticate_account",
-        return_value={"id": 7, "username": "admin"},
+        return_value={"id": 7, "username": "admin", "role": "admin"},
     )
     mocker.patch("app.server.create_session", return_value="session-token")
 
@@ -531,6 +657,67 @@ def test_registration_still_requires_a_minimum_password_length(test_client, mock
 
     assert response.status_code == 422
     create_account.assert_not_awaited()
+
+
+def test_account_profile_is_scoped_to_the_authenticated_user(authenticated_client, mocker):
+    profile = {"first_name": "Ada", "last_name": "Lovelace", "email": "ada@example.com"}
+    get_profile = mocker.patch("app.server.get_account_profile", return_value=profile)
+    update_profile = mocker.patch("app.server.update_account_profile", return_value=profile)
+
+    response = authenticated_client.get("/auth/profile")
+    assert response.status_code == 200
+    assert response.json() == profile
+    get_profile.assert_awaited_once_with(7)
+
+    response = authenticated_client.put("/auth/profile", json={
+        "first_name": " Ada ", "last_name": "Lovelace", "email": "ada@example.com",
+        "user_id": 99,
+    })
+    assert response.status_code == 200
+    assert response.json() == profile
+    update_profile.assert_awaited_once_with(7, "Ada", "Lovelace", "ada@example.com")
+
+
+def test_account_profile_can_be_cleared_and_validates_lengths(authenticated_client, mocker):
+    update_profile = mocker.patch(
+        "app.server.update_account_profile",
+        return_value={"first_name": None, "last_name": None, "email": None},
+    )
+    response = authenticated_client.put(
+        "/auth/profile", json={"first_name": " ", "last_name": "", "email": None}
+    )
+    assert response.status_code == 200
+    update_profile.assert_awaited_once_with(7, None, None, None)
+
+    response = authenticated_client.put("/auth/profile", json={"email": "a" * 255})
+    assert response.status_code == 422
+    assert update_profile.await_count == 1
+
+
+def test_account_profile_reports_storage_errors(authenticated_client, mocker):
+    from sqlalchemy.exc import SQLAlchemyError
+
+    load = mocker.patch("app.server.get_account_profile", side_effect=SQLAlchemyError())
+    response = authenticated_client.get("/auth/profile")
+    assert response.status_code == 503
+    assert response.json() == {"detail": "Account storage is unavailable"}
+    load.assert_awaited_once_with(7)
+    mocker.patch("app.server.update_account_profile", side_effect=SQLAlchemyError())
+    response = authenticated_client.put("/auth/profile", json={})
+    assert response.status_code == 503
+    assert response.json() == {"detail": "Account storage is unavailable"}
+
+
+def test_account_profile_reports_missing_account(authenticated_client, mocker):
+    mocker.patch("app.server.get_account_profile", return_value=None)
+    mocker.patch("app.server.update_account_profile", return_value=None)
+    assert authenticated_client.get("/auth/profile").status_code == 404
+    assert authenticated_client.put("/auth/profile", json={}).status_code == 404
+
+
+def test_account_profile_requires_login(test_client):
+    assert test_client.get("/auth/profile").status_code == 401
+    assert test_client.put("/auth/profile", json={}).status_code == 401
 
 
 def test_change_password(authenticated_client, mocker):
@@ -738,6 +925,7 @@ def test_list_managed_models_syncs_installed_ovms_inventory(authenticated_client
 def test_request_managed_model_uses_selected_conversion_options(
     authenticated_client, mocker
 ):
+    mocker.patch("app.server.has_user_huggingface_token", return_value=True)
     register = mocker.patch(
         "app.server.register_managed_model", return_value="managed-model"
     )
@@ -794,6 +982,33 @@ def test_request_managed_model_uses_selected_conversion_options(
     )
 
 
+def test_request_managed_public_model_without_huggingface_token(
+    authenticated_client, mocker
+):
+    mocker.patch("app.server.has_user_huggingface_token", return_value=False)
+    mocker.patch("app.server.register_managed_model", return_value="managed-model")
+    submit = mocker.patch(
+        "app.server._call_model_download",
+        return_value={"job_ids": ["job-1"], "status": "processing"},
+    )
+    mocker.patch("app.server.update_managed_model")
+
+    response = authenticated_client.post(
+        "/settings/models",
+        json={
+            "model_name": "sentence-transformers/all-MiniLM-L6-v2",
+            "task": "embedding",
+            "device": "GPU",
+            "precision": "int8",
+            "is_ovms": True,
+        },
+    )
+
+    assert response.status_code == 202
+    request_payload = submit.await_args.kwargs["payload"]
+    assert request_payload["credential_user_id"] is None
+
+
 def test_request_managed_model_rejects_path_like_model_names(authenticated_client):
     response = authenticated_client.post(
         "/settings/models",
@@ -814,3 +1029,35 @@ def test_set_default_model_updates_model_catalog(authenticated_client, mocker):
     assert response.status_code == 200
     assert response.json() == {"status": "success"}
     set_default.assert_awaited_once_with("deepseek-ai/model|llm|GPU|int4")
+
+
+def test_set_or_clear_decision_model(authenticated_client, mocker):
+    set_model = mocker.patch("app.server.set_decision_model")
+    mocker.patch(
+        "app.server.get_decision_model_settings",
+        return_value={"model_name": "Qwen/Qwen3-0.6B", "backend": "ovms"},
+    )
+
+    response = authenticated_client.put(
+        "/settings/models/decision", json={"model_id": "qwen-model"}
+    )
+    assert response.status_code == 200
+    assert response.json()["decision_model"]["model_name"] == "Qwen/Qwen3-0.6B"
+    set_model.assert_awaited_once_with("qwen-model")
+
+    set_model.reset_mock()
+    response = authenticated_client.put("/settings/models/decision", json={"model_id": None})
+    assert response.status_code == 200
+    set_model.assert_awaited_once_with(None)
+
+
+def test_set_decision_model_rejects_unavailable_model(authenticated_client, mocker):
+    mocker.patch(
+        "app.server.set_decision_model",
+        side_effect=ValueError("Select a ready OVMS language model for context selection."),
+    )
+    response = authenticated_client.put(
+        "/settings/models/decision", json={"model_id": "missing"}
+    )
+    assert response.status_code == 422
+    assert "ready OVMS language model" in response.json()["detail"]

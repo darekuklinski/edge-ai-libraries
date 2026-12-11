@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import asyncio
+import json
 import os
 import httpx
 from contextlib import AsyncExitStack
@@ -20,7 +21,8 @@ from langchain_openai import ChatOpenAI as EGAIModelServing
 from langchain_openai import OpenAIEmbeddings as EGAIEmbeddings
 from .custom_reranker import CustomReranker
 from .retrieval import retrieve_context
-from .account_store import get_default_model_settings
+from .account_store import get_default_model_settings, get_decision_model_settings
+from .decision_model import select_context_documents
 from .model_lifecycle import model_lifecycle
 from .system_prompts import get_system_prompt_for_model
 from .web_search import search_web, validated_refinement
@@ -201,6 +203,32 @@ def format_docs(docs):
     
     return "\n\n".join(formatted_docs)
 
+
+def format_thinking_block_sse(thinking_type: str, title: str, details: str, metadata: dict | None = None) -> str:
+    """
+    Format a thinking block as a Server-Sent Event.
+    
+    Args:
+        thinking_type (str): Type of thinking (reasoning, retrieval, reranking, web_search, etc.)
+        title (str): Short title for the thinking block
+        details (str): Detailed thinking information
+        metadata (dict): Additional metadata (latency, num_docs, etc.)
+    
+    Returns:
+        str: SSE formatted string starting with __THINKING__
+    """
+    block = {
+        "type": "thinking",
+        "data": {
+            "thinking_type": thinking_type,
+            "title": title,
+            "details": details,
+            "metadata": metadata or {},
+        }
+    }
+    return f"data: __THINKING__{json.dumps(block)}\n\n"
+
+
 async def process_chunks(
     conversation_messages, max_tokens, attachments=None, model_name=None, web_search=None,
     web_rules: list[WebRule] | None = None,
@@ -243,30 +271,43 @@ async def process_chunks(
     if not question_text or not question_text.strip():
         raise ValueError("Question text cannot be empty")
 
+    selected_model_name = model_name or LLM_MODEL
+    model_request_options = (
+        {
+            "extra_body": {
+                "chat_template_kwargs": {"enable_thinking": False},
+            },
+        }
+        if "qwen3" in selected_model_name.casefold()
+        else {}
+    )
+
     if LLM_BACKEND in ["vllm", "unknown"]:
         seed_value = None
         model = EGAIModelServing(
             openai_api_key="EMPTY",
             openai_api_base="{}".format(ENDPOINT_URL),
-            model_name=model_name or LLM_MODEL,
+            model_name=selected_model_name,
             top_p=0.99,
             temperature=0.01,
             streaming=True,
             callbacks=callbacks,
             stop=["\n\n"],
+            **model_request_options,
         )
     else:
         seed_value = int(os.getenv("SEED", 42))
         model = EGAIModelServing(
             openai_api_key="EMPTY",
             openai_api_base="{}".format(ENDPOINT_URL),
-            model_name=model_name or LLM_MODEL,
+            model_name=selected_model_name,
             top_p=0.99,
             temperature=0.01,
             streaming=True,
             callbacks=callbacks,
             seed=seed_value,
-            max_tokens=max_tokens
+            max_tokens=max_tokens,
+            **model_request_options,
         )
 
     reranker_settings = await get_default_model_settings("reranker")
@@ -278,6 +319,10 @@ async def process_chunks(
         f"{ENDPOINT_URL.rstrip('/')}/rerank"
         if use_ovms_reranker
         else RERANKER_ENDPOINT
+    )
+    decision_model_settings = await get_decision_model_settings()
+    decision_model_name = (
+        decision_model_settings["model_name"] if decision_model_settings else None
     )
     re_ranker = CustomReranker(
         reranking_endpoint=reranker_endpoint,
@@ -291,6 +336,18 @@ async def process_chunks(
             async with model_lifecycle.lease(reranker_model):
                 return await asyncio.to_thread(re_ranker.rerank, retrieved_docs)
         return await asyncio.to_thread(re_ranker.rerank, retrieved_docs)
+
+    async def select_context_fn(retrieved_docs: dict):
+        documents = web_documents + retrieved_docs.get("context", [])
+        if decision_model_name and len(documents) > 4:
+            async with model_lifecycle.lease(decision_model_name):
+                documents = await select_context_documents(
+                    question_text,
+                    documents,
+                    decision_model_name,
+                    ENDPOINT_URL,
+                )
+        return {**retrieved_docs, "selected_context": documents}
 
     re_ranker_lambda = RunnableLambda(rerank_context_fn)
     system_prompt = await get_system_prompt_for_model(model_name or LLM_MODEL)
@@ -327,8 +384,9 @@ async def process_chunks(
                 "history": lambda x: x["history"],
             })
             | re_ranker_lambda
+            | RunnableLambda(select_context_fn)
             | {
-                "context": lambda x: format_docs(web_documents + x["context"]),
+                "context": lambda x: format_docs(x["selected_context"]),
                 "question": lambda x: x["question"],
                 "history": lambda x: x["history"],
                 "system_prompt": lambda _: system_prompt,
@@ -345,6 +403,41 @@ async def process_chunks(
             "question": question_text,
             "attachments": attachments or [],
         }
+        
+        # Emit thinking block for retrieval
+        num_docs = FETCH_K if hasattr(retrieve_context, '__name__') else 1
+        yield format_thinking_block_sse(
+            "retrieval",
+            "Retrieving relevant documents from knowledge base",
+            f"Searching for {num_docs} most relevant documents using semantic similarity to your question.",
+            {"num_docs": num_docs}
+        )
+        
+        # Emit thinking block for web search if applicable
+        if web_search:
+            yield format_thinking_block_sse(
+                "web_search",
+                "Searching the web for current information",
+                f"Performing web search for: {web_search}\n\nFound {len(web_documents)} pages.",
+                {"pages_found": len(web_documents), "failures": web_failures}
+            )
+        
+        # Emit thinking block for reranking
+        yield format_thinking_block_sse(
+            "reranking",
+            "Reranking retrieved documents",
+            "Reordering documents by relevance to your question using a reranker model.",
+            {}
+        )
+        
+        # Emit thinking block for reasoning
+        yield format_thinking_block_sse(
+            "reasoning",
+            "Generating response",
+            "Using the retrieved context and system prompts to generate a comprehensive answer.",
+            {}
+        )
+        
         async for log in chain.astream(chain_input):
             if log == "\n":
                 yield f"data: \\n\\n\n\n"

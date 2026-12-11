@@ -44,6 +44,9 @@ def supervisord_text() -> str:
 class TestDefaultTelegrafConfig:
     """Default telegraf.conf must declare the inputs/outputs the service relies on."""
 
+    def test_telegraf_uses_explicit_non_strict_env_handling(self, supervisord_text: str):
+        assert "command=telegraf --non-strict-env-handling" in supervisord_text
+
     def test_no_websocket_output(self, telegraf_text: str):
         # The service streams metrics to clients via SSE (/metrics/stream),
         # which scrapes the Prometheus endpoint below. The legacy

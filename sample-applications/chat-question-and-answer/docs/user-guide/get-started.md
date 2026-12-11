@@ -32,9 +32,10 @@ about 112 MB. Other models can be configured in `.env`.
 
 ### Gated Models
 
-The default CPU models are public and can be downloaded without a token. To run
-a gated or private model, provide a Hugging Face token and request access on
-the model's Hugging Face page. Create a token at
+The default startup models are public and can be downloaded without a token.
+To download a gated or private model after deployment, request access on the
+model's Hugging Face page, then save your token in Settings > Hugging Face in
+the application. Create a token at
 [Hugging Face tokens](https://huggingface.co/settings/tokens).
 
 ## Deploying for the first time
@@ -57,12 +58,11 @@ application health check.
    cp .env.example .env
    ```
 
-   The default CPU models are public, so you can leave
-   `HUGGINGFACEHUB_API_TOKEN` blank. Set a token in `.env` or enter one when
-   prompted to use gated/private models. Set `DEVICE=CPU` or `DEVICE=GPU` in
-   `.env`; CPU is the default in the example. The launcher generates and saves
-   the local encryption and service-authentication keys needed by account
-   token settings when those values are blank.
+   No Hugging Face token is needed for the default startup models. Set
+   `DEVICE=CPU` or `DEVICE=GPU` in `.env`; CPU is the default in the example.
+   The launcher generates and saves the local encryption and
+   service-authentication keys needed by account token settings when those
+   values are blank.
    GPU deployment requires a supported Intel GPU driver and `/dev/dri` render
    device.
 
@@ -94,23 +94,26 @@ podman compose logs -f
 
 Use `docker compose` instead if Docker was selected. You can interact with a
 running service using `podman exec -it <container> <command>` (or
-`docker exec`); for example, `podman exec -it chatqna-ui sh`.
+`docker exec`); for example, `podman exec -it chatqna-web-ui sh`.
 For Podman, the launcher uses local image names for the backend and UI builds
 so Compose runs the images it just built rather than resolving them from a
 remote registry.
 
-When ready, open `http://localhost:8101` (or `http://<host-ip>:8101` from
-another device). Choose the language model before sending the first message in
-a new conversation; the selector disappears once the conversation starts. Use
-the dashboard to add documents or HTTPS links to a context and start a Q&A
-session. The first model download can take a while.
+The launcher generates a self-signed certificate for `localhost` and the
+configured host address. Open `https://localhost:8101` (or
+`https://<host-ip>:8101` from another device). Browsers will show a trust
+warning until `certs/chatqna.crt` is added to the device's trusted certificates.
+The private key stays in the ignored `certs/` directory and is not committed.
+Choose the language model before sending the first message in a new
+conversation; the selector disappears once the conversation starts. Use the
+dashboard to add documents or HTTPS links to a context and start a Q&A session.
+The first model download can take a while.
 
 ### Unattended deployment
 
 For CI or other non-interactive deployments, configure required inputs in
 `.env` or export them before running the launcher. Provide the target device
-and a unique initial admin password. A Hugging Face token is optional when
-using public models:
+and a unique initial admin password:
 
 ```bash
 export DEVICE=CPU
@@ -118,11 +121,12 @@ export CHATQNA_ADMIN_PASSWORD='your-unique-password'
 ./easy-deploy.sh deploy
 ```
 
-Add `HUGGINGFACEHUB_API_TOKEN` to the environment or `.env` when using a
-gated/private model. Environment values take precedence over `.env`.
-Alternatively, set these values in the local `.env` file. Keep `.env` private
-and do not commit it. The launcher exits with an error instead of waiting for
-input when required values are missing in a non-interactive session.
+After deployment, save a Hugging Face token under Settings > Models > Hugging
+Face token to download gated or private models. Environment values take
+precedence over `.env`.
+Alternatively, set the deployment values in the local `.env` file. Keep `.env`
+private and do not commit it. The launcher exits with an error instead of
+waiting for input when required values are missing in a non-interactive session.
 
 ### Resetting a deployment
 

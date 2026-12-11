@@ -48,6 +48,7 @@ function App() {
   const [historyReady, setHistoryReady] = useState(false);
   const [historyError, setHistoryError] = useState("");
   const [showSettings, setShowSettings] = useState(false);
+  const accountId = account?.id;
   const [inferenceUnavailable, setInferenceUnavailable] = useState(false);
   const saveQueue = useRef<Promise<unknown>>(Promise.resolve());
   const saveErrorShown = useRef(false);
@@ -66,7 +67,7 @@ function App() {
   }, []);
 
   useEffect(() => {
-    if (!account) {
+    if (accountId === undefined) {
       setHistoryReady(false);
       return;
     }
@@ -89,10 +90,10 @@ function App() {
     return () => {
       active = false;
     };
-  }, [account?.id, dispatch]);
+  }, [accountId, dispatch]);
 
   useEffect(() => {
-    if (!account || !historyReady) {
+    if (accountId === undefined || !historyReady) {
       return;
     }
 
@@ -117,7 +118,7 @@ function App() {
       active = false;
       window.clearInterval(interval);
     };
-  }, [account?.id, historyReady]);
+  }, [accountId, historyReady]);
 
   useEffect(() => {
     if (!account || !historyReady) {
@@ -242,11 +243,15 @@ function App() {
               onBack={() => setShowSettings(false)}
               isAdmin={account.role === "admin"}
               currentUserId={account.id}
+              permissions={account.permissions}
             />
           ) : (
             <>
               <div className="chat-container">
-                <Conversation title={title} />
+                <Conversation title={title}
+                  canReadModels={account.role === "admin" || account.permissions.includes("models.read")}
+                  canExecuteModels={account.role === "admin" || account.permissions.includes("models.execute")}
+                  canReadWeb={account.role === "admin" || account.permissions.includes("web_access.read")} />
               </div>
               <MetricsPanel />
             </>

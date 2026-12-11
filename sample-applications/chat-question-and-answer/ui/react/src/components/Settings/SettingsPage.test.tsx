@@ -16,9 +16,13 @@ vi.mock("../../utils/client", () => ({
 describe("SettingsPage", () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    vi.mocked(client.get).mockResolvedValue({
-      data: { configured: false },
-    } as never);
+    vi.mocked(client.get).mockImplementation(async (url) => ({
+      data: String(url).endsWith("/auth/profile")
+        ? { first_name: null, last_name: null, email: null }
+        : String(url).endsWith("/settings/models")
+          ? { models: [] }
+        : { configured: false },
+    } as never));
     vi.stubGlobal(
       "matchMedia",
       vi.fn().mockImplementation((media: string) => ({
@@ -40,6 +44,9 @@ describe("SettingsPage", () => {
         disconnect() {}
       },
     );
+    Object.defineProperty(HTMLElement.prototype, "scrollIntoView", {
+      configurable: true, value: vi.fn(),
+    });
   });
 
   afterEach(() => {
@@ -53,6 +60,7 @@ describe("SettingsPage", () => {
       </MantineProvider>,
     );
 
+    fireEvent.click(screen.getByRole("tab", { name: "Password" }));
     fireEvent.change(screen.getByLabelText(/Current password/), {
       target: { value: "current-password" },
     });
@@ -78,6 +86,7 @@ describe("SettingsPage", () => {
       </MantineProvider>,
     );
 
+    fireEvent.click(screen.getByRole("tab", { name: "Password" }));
     fireEvent.change(screen.getByLabelText(/Current password/), {
       target: { value: "current-password" },
     });
@@ -101,6 +110,48 @@ describe("SettingsPage", () => {
     expect(await screen.findByText("Your password has been changed.")).toBeTruthy();
   });
 
+  it("loads, edits, and clears optional account details", async () => {
+    const profile = { first_name: "Ada", last_name: "Lovelace", email: "ada@example.com" };
+    vi.mocked(client.get).mockResolvedValue({ data: profile } as never);
+    vi.mocked(client.put).mockResolvedValue({
+      data: { first_name: null, last_name: "Byron", email: null },
+    } as never);
+    render(<MantineProvider><SettingsPage onBack={vi.fn()} /></MantineProvider>);
+    expect(screen.getByRole("tab", { name: "Account", selected: true })).toBeTruthy();
+    expect(await screen.findByLabelText("First name")).toHaveProperty("value", "Ada");
+    fireEvent.change(screen.getByLabelText("First name"), { target: { value: "" } });
+    fireEvent.change(screen.getByLabelText("Surname"), { target: { value: "Byron" } });
+    fireEvent.change(screen.getByLabelText("Email address"), { target: { value: "" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save account details" }));
+    await waitFor(() => expect(client.put).toHaveBeenCalledWith(
+      expect.stringContaining("/auth/profile"),
+      { first_name: "", last_name: "Byron", email: "" },
+    ));
+    expect(await screen.findByText("Your account details have been saved.")).toBeTruthy();
+    expect(screen.getByLabelText("First name")).toHaveProperty("value", "");
+    expect(screen.getByLabelText("Surname")).toHaveProperty("value", "Byron");
+  });
+
+  it("prevents saving until account details load and allows retry", async () => {
+    vi.mocked(client.get)
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockResolvedValueOnce({ data: { first_name: null, last_name: null, email: null } } as never);
+    render(<MantineProvider><SettingsPage onBack={vi.fn()} /></MantineProvider>);
+    expect(await screen.findByText("Could not load your account details. Please retry.")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Save account details" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByRole("button", { name: "Save account details" })).toBeTruthy();
+  });
+
+  it("preserves entered details when saving fails", async () => {
+    vi.mocked(client.put).mockRejectedValue(new Error("offline"));
+    render(<MantineProvider><SettingsPage onBack={vi.fn()} /></MantineProvider>);
+    fireEvent.change(await screen.findByLabelText("First name"), { target: { value: "Ada" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save account details" }));
+    expect(await screen.findByText("Could not save your account details. Please try again.")).toBeTruthy();
+    expect(screen.getByLabelText("First name")).toHaveProperty("value", "Ada");
+  });
+
   it("returns to the chat when requested", () => {
     const onBack = vi.fn();
     render(
@@ -114,18 +165,20 @@ describe("SettingsPage", () => {
   });
 
   it("adds and removes per-user web rules", async () => {
-    const rule = { kind: "url", effect: "allow", value: "https://example.com/article" };
+    const rule = { kind: "url", effect: "allow", value: "https://example.com/article", access: "write" };
     vi.mocked(client.get).mockResolvedValue({ data: { rules: [] } } as never);
     vi.mocked(client.put)
       .mockResolvedValueOnce({ data: { rules: [rule] } } as never)
       .mockResolvedValueOnce({ data: { rules: [] } } as never);
-    render(<MantineProvider><SettingsPage onBack={vi.fn()} /></MantineProvider>);
+    render(<MantineProvider><SettingsPage onBack={vi.fn()} permissions={["web_access.read", "web_access.add", "web_access.remove"]} /></MantineProvider>);
     fireEvent.click(screen.getByRole("tab", { name: "Web access" }));
+    fireEvent.click(await screen.findByLabelText("Access"));
+    fireEvent.click(screen.getByRole("option", { name: "Write" }));
     fireEvent.change(await screen.findByLabelText(/HTTPS page URL/), { target: { value: rule.value } });
     fireEvent.click(screen.getByRole("button", { name: "Add rule" }));
     await screen.findByText(rule.value);
     expect(client.put).toHaveBeenCalledWith(expect.stringContaining("/settings/web-access"), { rules: [rule] });
-    fireEvent.click(screen.getByRole("button", { name: `Remove ${rule.value}` }));
+    fireEvent.click(screen.getByRole("button", { name: `Remove write ${rule.value}` }));
     await waitFor(() => expect(client.put).toHaveBeenLastCalledWith(
       expect.stringContaining("/settings/web-access"), { rules: [] },
     ));
@@ -133,7 +186,7 @@ describe("SettingsPage", () => {
 
   it("does not allow rule replacement when loading rules fails", async () => {
     vi.mocked(client.get).mockRejectedValue(new Error("offline"));
-    render(<MantineProvider><SettingsPage onBack={vi.fn()} /></MantineProvider>);
+    render(<MantineProvider><SettingsPage onBack={vi.fn()} permissions={["web_access.read"]} /></MantineProvider>);
     fireEvent.click(screen.getByRole("tab", { name: "Web access" }));
     expect(await screen.findByText("Could not load web access rules. Please retry.")).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Add rule" })).toBeNull();
@@ -143,11 +196,12 @@ describe("SettingsPage", () => {
     vi.mocked(client.put).mockResolvedValue({ data: { status: "success" } } as never);
     render(
       <MantineProvider>
-        <SettingsPage onBack={vi.fn()} />
+        <SettingsPage onBack={vi.fn()} permissions={["models.read"]} />
       </MantineProvider>,
     );
 
-    fireEvent.click(screen.getByRole("tab", { name: "Hugging Face" }));
+    fireEvent.click(screen.getByRole("tab", { name: "Models" }));
+    fireEvent.click(screen.getByRole("tab", { name: "Hugging Face token" }));
     fireEvent.change(await screen.findByPlaceholderText("hf_…"), {
       target: { value: "hf_secret-token" },
     });
@@ -166,17 +220,20 @@ describe("SettingsPage", () => {
   });
 
   it("removes a previously saved Hugging Face token", async () => {
-    vi.mocked(client.get).mockResolvedValue({
-      data: { configured: true },
-    } as never);
+    vi.mocked(client.get).mockImplementation(async (url) => ({
+      data: String(url).endsWith("/auth/huggingface-token")
+        ? { configured: true }
+        : { models: [] },
+    } as never));
     vi.mocked(client.delete).mockResolvedValue({ data: { status: "success" } } as never);
     render(
       <MantineProvider>
-        <SettingsPage onBack={vi.fn()} />
+        <SettingsPage onBack={vi.fn()} permissions={["models.read"]} />
       </MantineProvider>,
     );
 
-    fireEvent.click(screen.getByRole("tab", { name: "Hugging Face" }));
+    fireEvent.click(screen.getByRole("tab", { name: "Models" }));
+    fireEvent.click(screen.getByRole("tab", { name: "Hugging Face token" }));
     fireEvent.click(await screen.findByRole("button", { name: "Remove token" }));
 
     await waitFor(() => {
@@ -185,6 +242,52 @@ describe("SettingsPage", () => {
       );
     });
     expect(await screen.findByText("Your saved Hugging Face token has been removed.")).toBeTruthy();
+  });
+
+  it("gates access-restricted recommendations on an HF token and downloads public recommendations", async () => {
+    vi.mocked(client.get).mockImplementation(async (url) => ({
+      data: String(url).endsWith("/auth/huggingface-token")
+        ? { configured: false }
+        : { models: [] },
+    } as never));
+    vi.mocked(client.put).mockResolvedValue({ data: { status: "success" } } as never);
+    vi.mocked(client.post).mockResolvedValue({ data: { status: "downloading" } } as never);
+    render(
+      <MantineProvider>
+        <SettingsPage onBack={vi.fn()} permissions={["models.read", "models.add"]} />
+      </MantineProvider>,
+    );
+
+    fireEvent.click(screen.getByRole("tab", { name: "Models" }));
+    fireEvent.click(screen.getByRole("tab", { name: "Recommendations" }));
+    const gatedDownload = await screen.findByRole("button", {
+      name: "Download Llama 3.1 8B (gated alternative)",
+    });
+    expect(gatedDownload).toBeDisabled();
+
+    fireEvent.click(screen.getByRole("tab", { name: "Hugging Face token" }));
+    fireEvent.change(await screen.findByPlaceholderText("hf_…"), {
+      target: { value: "hf_test-token" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save token" }));
+    expect(await screen.findByText("Your Hugging Face token has been saved securely.")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("tab", { name: "Recommendations" }));
+    await waitFor(() => expect(gatedDownload).toBeEnabled());
+    fireEvent.click(screen.getByRole("button", { name: "Download Qwen3 8B" }));
+
+    await waitFor(() => {
+      expect(client.post).toHaveBeenCalledWith(
+        expect.stringContaining("/settings/models"),
+        {
+          model_name: "Qwen/Qwen3-8B",
+          task: "llm",
+          device: "GPU",
+          precision: "int4",
+          is_ovms: true,
+        },
+      );
+    });
   });
 
   it("lists available models by task", async () => {
@@ -216,33 +319,34 @@ describe("SettingsPage", () => {
     } as never);
     render(
       <MantineProvider>
-        <SettingsPage onBack={vi.fn()} />
+        <SettingsPage onBack={vi.fn()} permissions={["models.read"]} />
       </MantineProvider>,
     );
 
     fireEvent.click(screen.getByRole("tab", { name: "Models" }));
 
     expect(await screen.findByText("LLM")).toBeTruthy();
-    expect(screen.getByText("Reranker / Embedding")).toBeTruthy();
     expect(screen.getByText("chat-model")).toBeTruthy();
-    expect(screen.getByText("embed-model")).toBeTruthy();
     const llmTable = screen.getAllByRole("table")[0];
     expect(llmTable.getAttribute("data-with-table-border")).toBe("true");
     expect(
       llmTable.querySelector("th")?.getAttribute("data-with-column-border"),
     ).toBe("true");
     expect(screen.getByRole("main").className).toContain("settingsPage");
+    fireEvent.click(screen.getByRole("tab", { name: "Embedding models" }));
+    expect(screen.getByText("embed-model")).toBeTruthy();
+    expect(screen.queryByRole("tabpanel", { name: "LLM models" })).toBeNull();
   });
 
   it("shows user administration only to admins and promotes standard accounts", async () => {
-    vi.mocked(client.get).mockResolvedValue({
-      data: {
-        users: [
+    vi.mocked(client.get).mockImplementation(async (url) => ({
+      data: String(url).includes("access-roles")
+        ? { roles: [], memberships: [], permissions: [] }
+        : { users: [
           { id: 1, username: "admin", role: "admin" },
           { id: 2, username: "member", role: "standard" },
-        ],
-      },
-    } as never);
+        ] },
+    } as never));
     vi.mocked(client.put).mockResolvedValue({
       data: { id: 2, username: "member", role: "admin" },
     } as never);
@@ -256,7 +360,7 @@ describe("SettingsPage", () => {
     );
 
     fireEvent.click(screen.getByRole("tab", { name: "Admin" }));
-    expect(await screen.findByText("Create administrator account")).toBeTruthy();
+    expect(await screen.findByText("member")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Promote to admin" }));
 
     await waitFor(() => {
@@ -266,6 +370,7 @@ describe("SettingsPage", () => {
       );
     });
 
+    fireEvent.click(screen.getByRole("tab", { name: "Create admin" }));
     fireEvent.change(screen.getByLabelText(/^Username/), {
       target: { value: "new-admin" },
     });
@@ -292,6 +397,14 @@ describe("SettingsPage", () => {
       </MantineProvider>,
     );
 
+    expect(screen.queryByRole("tab", { name: "Admin" })).toBeNull();
+  });
+
+  it("shows only settings the user may read", () => {
+    render(<MantineProvider><SettingsPage onBack={vi.fn()} permissions={["system_prompt.read"]} /></MantineProvider>);
+    expect(screen.getByRole("tab", { name: "System prompts" })).toBeTruthy();
+    expect(screen.queryByRole("tab", { name: "Models" })).toBeNull();
+    expect(screen.queryByRole("tab", { name: "Web access" })).toBeNull();
     expect(screen.queryByRole("tab", { name: "Admin" })).toBeNull();
   });
 
@@ -336,11 +449,12 @@ describe("SettingsPage", () => {
     vi.mocked(client.post).mockResolvedValue({ data: { status: "downloading" } } as never);
     render(
       <MantineProvider>
-        <SettingsPage onBack={vi.fn()} />
+        <SettingsPage onBack={vi.fn()} permissions={["models.read", "models.add"]} />
       </MantineProvider>,
     );
 
     fireEvent.click(screen.getByRole("tab", { name: "Models" }));
+    fireEvent.click(screen.getByRole("tab", { name: "Add model" }));
     fireEvent.change(
       await screen.findByPlaceholderText("deepseek-ai/dspark_qwen3_4b_block7"),
       { target: { value: "deepseek-ai/dspark_qwen3_4b_block7" } },
@@ -386,11 +500,12 @@ describe("SettingsPage", () => {
     vi.mocked(client.put).mockResolvedValue({ data: { status: "success" } } as never);
     render(
       <MantineProvider>
-        <SettingsPage onBack={vi.fn()} />
+        <SettingsPage onBack={vi.fn()} permissions={["models.read", "models.write"]} />
       </MantineProvider>,
     );
 
     fireEvent.click(screen.getByRole("tab", { name: "Models" }));
+    fireEvent.click(screen.getByRole("tab", { name: "Embedding models" }));
     fireEvent.click(await screen.findByRole("button", { name: "Set default" }));
 
     await waitFor(() => {
@@ -426,11 +541,12 @@ describe("SettingsPage", () => {
     } as never);
     render(
       <MantineProvider>
-        <SettingsPage onBack={vi.fn()} />
+        <SettingsPage onBack={vi.fn()} permissions={["models.read"]} />
       </MantineProvider>,
     );
 
     fireEvent.click(screen.getByRole("tab", { name: "Models" }));
+    fireEvent.click(await screen.findByRole("tab", { name: /Notifications/ }));
     fireEvent.click(await screen.findByRole("button", { name: "View failure log" }));
 
     expect(await screen.findByText("Failure details: failed-model")).toBeTruthy();

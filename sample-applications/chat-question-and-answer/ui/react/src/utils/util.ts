@@ -64,7 +64,7 @@ export const checkHealth = async () => {
           'LLM model server is not ready to accept connections. Please try after a few minutes.',
       };
     }
-  } catch (error) {
+  } catch {
     return {
       status: 503,
       message:

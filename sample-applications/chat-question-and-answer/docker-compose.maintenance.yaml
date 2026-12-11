@@ -1,0 +1,33 @@
+# Optional rootless Podman maintenance helper. Do not publish its port.
+services:
+  chatqna:
+    environment:
+      SYSTEM_MAINTENANCE_URL: http://system-maintenance:8090
+      SYSTEM_MAINTENANCE_TOKEN: ${SYSTEM_MAINTENANCE_TOKEN:?Set a unique maintenance token}
+      SYSTEM_ALLOWED_ORIGIN: ${SYSTEM_ALLOWED_ORIGIN:?Set the exact browser origin}
+      SYSTEM_POSTGRES_UI_URL: ${SYSTEM_POSTGRES_UI_URL:-}
+    networks:
+      - maintenance
+
+  system-maintenance:
+    container_name: chatqna-system-maintenance
+    image: ${BE_IMAGE_NAME}
+    command: ["uvicorn", "app.system_helper:app", "--host", "0.0.0.0", "--port", "8090"]
+    user: "${HOST_UID:?Set HOST_UID}:${USER_GROUP_ID:?Set USER_GROUP_ID}"
+    userns_mode: keep-id
+    environment:
+      SYSTEM_MAINTENANCE_TOKEN: ${SYSTEM_MAINTENANCE_TOKEN:?Set a unique maintenance token}
+      SYSTEM_PROJECT_NAME: ${SYSTEM_PROJECT_NAME:?Set the Compose project name}
+      CONTAINER_HOST: unix:///run/podman/podman.sock
+    volumes:
+      - "${PODMAN_SOCKET:?Set the rootless Podman socket path}:/run/podman/podman.sock:ro"
+    security_opt:
+      - label=type:container_runtime_t
+    cap_drop:
+      - ALL
+    networks:
+      - maintenance
+
+networks:
+  maintenance:
+    internal: true

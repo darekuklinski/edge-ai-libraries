@@ -58,7 +58,10 @@ def test_direct_url_never_contacts_search_provider(monkeypatch):
 def test_search_never_fetches_disallowed_results(monkeypatch):
     seen = []
     monkeypatch.setattr(web_search, "fetch_read_only_page", lambda url: seen.append(url) or Document(page_content="ok", metadata={"source": url}))
-    rules = RULES + [{"kind": "url", "effect": "deny", "value": "https://example.org/article"}]
+    rules = RULES + [
+        {"kind": "url", "effect": "deny", "value": "https://example.org/article"},
+        {"kind": "url", "effect": "deny", "value": "https://other.example/"},
+    ]
 
     async def run():
         async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _request: httpx.Response(
@@ -69,6 +72,31 @@ def test_search_never_fetches_disallowed_results(monkeypatch):
     result = asyncio.run(run())
     assert seen == ["https://example.com/article"]
     assert result.failures == 2
+
+
+def test_configured_mcp_search_uses_local_safe_fetch_path(monkeypatch):
+    seen = []
+    monkeypatch.setattr(web_search, "is_web_mcp_configured", lambda: True)
+    async def search_links(query):
+        assert query == "Apollo 11"
+        return ["https://example.com/article", "http://127.0.0.1/"]
+    monkeypatch.setattr(web_search, "search_mcp_links", search_links)
+    monkeypatch.setattr(
+        web_search,
+        "fetch_read_only_page",
+        lambda url: seen.append(url) or Document(page_content="public result", metadata={"source": url}),
+    )
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(
+            lambda _request: pytest.fail("Bing fallback must not be used when MCP is configured")
+        )) as client:
+            return await web_search.search_web("Apollo 11", client, [])
+
+    result = asyncio.run(run())
+    assert seen == ["https://example.com/article"]
+    assert result.documents[0].page_content == "public result"
+    assert result.failures == 1
 
 
 def test_search_errors_are_reported():

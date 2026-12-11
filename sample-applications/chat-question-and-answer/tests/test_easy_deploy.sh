@@ -68,4 +68,26 @@ output="$(cd / && bash "$launcher" cleanup --full-clean --dry-run)"
 grep -Fxq "$tmp_dir/sample" "$DOCKER_LOG"
 grep -Fq 'down --volumes --remove-orphans --rmi all --timeout 10' "$DOCKER_LOG"
 
+if command -v script >/dev/null 2>&1; then
+    cat > "$tmp_dir/configure-environment-test.sh" <<'EOF'
+#!/usr/bin/env bash
+set -Eeuo pipefail
+source "$LAUNCHER_SCRIPT"
+chatqna_dir="$TEST_SAMPLE_DIR"
+DEVICE=CPU
+CHATQNA_ADMIN_PASSWORD=test-password
+HOST_IP=127.0.0.1
+APP_SYSTEM_INFO=test
+MODEL_PATH="$TEST_MODEL_PATH"
+unset HUGGINGFACEHUB_API_TOKEN
+configure_environment
+printf 'Configuration completed.\n'
+EOF
+    output="$(env LAUNCHER_SCRIPT="$sample_dir/scripts/run_chatQnA.sh" \
+        TEST_SAMPLE_DIR="$sample_dir" TEST_MODEL_PATH="$tmp_dir/models" \
+        script -q -e -c "bash '$tmp_dir/configure-environment-test.sh'" /dev/null </dev/null)"
+    [[ "$output" == *'Configuration completed.'* ]]
+    [[ "$output" != *'Hugging Face API token'* ]]
+fi
+
 printf 'easy-deploy tests passed.\n'

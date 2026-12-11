@@ -58,6 +58,9 @@ async def _ensure_tables() -> None:
                         password_hash TEXT NOT NULL,
                         role TEXT NOT NULL DEFAULT 'standard'
                             CHECK (role IN ('admin', 'standard')),
+                        first_name VARCHAR(128),
+                        last_name VARCHAR(128),
+                        email VARCHAR(254),
                         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
                     )
                     """
@@ -84,6 +87,17 @@ async def _ensure_tables() -> None:
                         END IF;
                     END;
                     $$
+                    """
+                )
+            )
+            await connection.execute(
+                text(
+                    """
+                    ALTER TABLE chat_users
+                        ADD COLUMN IF NOT EXISTS first_name VARCHAR(128),
+                        ADD COLUMN IF NOT EXISTS last_name VARCHAR(128),
+                        ADD COLUMN IF NOT EXISTS email VARCHAR(254),
+                        ADD COLUMN IF NOT EXISTS show_thinking_process BOOLEAN NOT NULL DEFAULT FALSE
                     """
                 )
             )
@@ -130,6 +144,18 @@ async def _ensure_tables() -> None:
             )
             await connection.execute(
                 text("ALTER TABLE chat_models DROP CONSTRAINT IF EXISTS chat_models_model_name_key")
+            )
+            await connection.execute(
+                text(
+                    """
+                    CREATE TABLE IF NOT EXISTS chat_decision_model (
+                        id SMALLINT PRIMARY KEY CHECK (id = 1),
+                        model_id TEXT NOT NULL
+                            REFERENCES chat_models(id) ON DELETE RESTRICT,
+                        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                    )
+                    """
+                )
             )
             await connection.execute(
                 text(
@@ -189,9 +215,13 @@ async def _ensure_tables() -> None:
 
             from .system_prompts import initialize_system_prompts
             from .web_policy import initialize_web_policy
+            from .roles import initialize_roles
+            from .web_write import initialize_web_write
 
             await initialize_system_prompts(connection)
             await initialize_web_policy(connection)
+            await initialize_roles(connection)
+            await initialize_web_write(connection)
 
             configured_models = (
                 (
@@ -547,6 +577,10 @@ async def create_account(
                 },
             )
             user = result.mappings().one()
+            await connection.execute(text("""
+                INSERT INTO chat_user_access_roles (user_id, role_id)
+                SELECT :user_id, id FROM chat_access_roles WHERE name = 'Standard'
+            """), {"user_id": user["id"]})
     except IntegrityError as error:
         raise ValueError("An account with this username already exists.") from error
 
@@ -570,6 +604,80 @@ async def list_user_accounts() -> list[dict[str, Any]]:
             )
         )
         return [dict(user) for user in result.mappings()]
+
+
+async def get_account_profile(user_id: int) -> dict[str, Any] | None:
+    await _ensure_tables()
+    async with _get_engine().connect() as connection:
+        result = await connection.execute(
+            text(
+                """
+                SELECT first_name, last_name, email
+                FROM chat_users WHERE id = :user_id
+                """
+            ),
+            {"user_id": user_id},
+        )
+        profile = result.mappings().one_or_none()
+    return dict(profile) if profile is not None else None
+
+
+async def update_account_profile(
+    user_id: int, first_name: str | None, last_name: str | None, email: str | None
+) -> dict[str, Any] | None:
+    await _ensure_tables()
+    async with _get_engine().begin() as connection:
+        result = await connection.execute(
+            text(
+                """
+                UPDATE chat_users
+                SET first_name = :first_name, last_name = :last_name, email = :email
+                WHERE id = :user_id
+                RETURNING first_name, last_name, email
+                """
+            ),
+            {
+                "user_id": user_id,
+                "first_name": first_name,
+                "last_name": last_name,
+                "email": email,
+            },
+        )
+        profile = result.mappings().one_or_none()
+    return dict(profile) if profile is not None else None
+
+
+async def get_thinking_preference(user_id: int) -> bool:
+    """Get user's preference for showing thinking process"""
+    await _ensure_tables()
+    async with _get_engine().connect() as connection:
+        result = await connection.execute(
+            text(
+                """
+                SELECT show_thinking_process
+                FROM chat_users WHERE id = :user_id
+                """
+            ),
+            {"user_id": user_id},
+        )
+        row = result.mappings().one_or_none()
+    return row["show_thinking_process"] if row else False
+
+
+async def set_thinking_preference(user_id: int, show_thinking: bool) -> None:
+    """Set user's preference for showing thinking process"""
+    await _ensure_tables()
+    async with _get_engine().begin() as connection:
+        await connection.execute(
+            text(
+                """
+                UPDATE chat_users
+                SET show_thinking_process = :show_thinking
+                WHERE id = :user_id
+                """
+            ),
+            {"user_id": user_id, "show_thinking": show_thinking},
+        )
 
 
 async def set_account_role(
@@ -615,7 +723,11 @@ async def get_managed_model_for_removal(model_id: str) -> dict[str, Any] | None:
             text(
                 """
                 SELECT id, model_name, task, backend, artifact_location, status,
-                       is_default, metadata
+                       is_default, metadata,
+                       EXISTS (
+                           SELECT 1 FROM chat_decision_model decision
+                           WHERE decision.model_id = chat_models.id
+                       ) AS is_decision_model
                 FROM chat_models
                 WHERE id = :model_id
                 """
@@ -638,6 +750,10 @@ async def begin_managed_model_removal(model_id: str) -> bool:
                   AND is_default = FALSE
                   AND status = 'ready'
                   AND artifact_location IS NOT NULL
+                  AND NOT EXISTS (
+                      SELECT 1 FROM chat_decision_model decision
+                      WHERE decision.model_id = chat_models.id
+                  )
                 """
             ),
             {"model_id": model_id},
@@ -671,6 +787,10 @@ async def delete_managed_model_record(model_id: str) -> bool:
                   AND is_default = FALSE
                   AND status = 'deleting'
                   AND artifact_location IS NOT NULL
+                  AND NOT EXISTS (
+                      SELECT 1 FROM chat_decision_model decision
+                      WHERE decision.model_id = chat_models.id
+                  )
                 """
             ),
             {"model_id": model_id},
@@ -1100,7 +1220,11 @@ async def get_model_catalog() -> list[dict[str, Any]]:
             text(
                 """
                 SELECT id, model_name, display_name, task, backend, artifact_location,
-                       status, is_default, metadata, created_at, updated_at
+                       status, is_default, metadata, created_at, updated_at,
+                       EXISTS (
+                           SELECT 1 FROM chat_decision_model decision
+                           WHERE decision.model_id = chat_models.id
+                       ) AS is_decision_model
                 FROM chat_models
                 ORDER BY CASE task
                     WHEN 'llm' THEN 0
@@ -1311,6 +1435,63 @@ async def get_default_model_settings(task: str) -> dict[str, str] | None:
             {"task": task},
         )
         row = result.mappings().one_or_none()
+        return dict(row) if row else None
+
+
+async def set_decision_model(model_id: str | None) -> None:
+    await _ensure_tables()
+    async with _get_engine().begin() as connection:
+        if model_id is None:
+            await connection.execute(
+                text("DELETE FROM chat_decision_model WHERE id = 1")
+            )
+            return
+
+        model = await connection.execute(
+            text(
+                """
+                SELECT 1 FROM chat_models
+                WHERE id = :id
+                  AND task = 'llm'
+                  AND backend = 'ovms'
+                  AND status = 'ready'
+                FOR UPDATE
+                """
+            ),
+            {"id": model_id},
+        )
+        if model.scalar_one_or_none() is None:
+            raise ValueError("Select a ready OVMS language model for context selection.")
+
+        await connection.execute(
+            text(
+                """
+                INSERT INTO chat_decision_model (id, model_id, updated_at)
+                VALUES (1, :model_id, NOW())
+                ON CONFLICT (id) DO UPDATE
+                SET model_id = EXCLUDED.model_id, updated_at = NOW()
+                """
+            ),
+            {"model_id": model_id},
+        )
+
+
+async def get_decision_model_settings() -> dict[str, str] | None:
+    await _ensure_tables()
+    async with _get_engine().connect() as connection:
+        result = await connection.execute(
+            text(
+                """
+                SELECT model.model_name, model.backend, model.status
+                FROM chat_decision_model decision
+                JOIN chat_models model ON model.id = decision.model_id
+                WHERE decision.id = 1
+                """
+            )
+        )
+        row = result.mappings().one_or_none()
+        if row and (row["status"] != "ready" or row["backend"] != "ovms"):
+            raise ValueError("The configured decision model is not a ready OVMS model.")
         return dict(row) if row else None
 
 

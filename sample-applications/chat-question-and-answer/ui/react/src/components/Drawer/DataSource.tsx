@@ -59,7 +59,7 @@ export default function DataSource({ opened, onClose }: Props) {
 
     // Check for duplicate by comparing original filename
     const originalFileName = file.name;
-    const isDuplicate = files.some((existingFile: any) => {
+    const isDuplicate = files.some((existingFile) => {
       const existingOriginalName = extractOriginalFilename(existingFile.file_name);
       return existingOriginalName === originalFileName;
     });
@@ -106,7 +106,7 @@ export default function DataSource({ opened, onClose }: Props) {
 
       // Check for duplicate URLs against existing database links
       const duplicateLinks = validLinks.filter((newLink: string) =>
-        links.some((existingLink: any) => existingLink === newLink)
+        links.some((existingLink) => existingLink === newLink)
       );
 
       if (duplicateLinks.length > 0) {
@@ -159,7 +159,7 @@ export default function DataSource({ opened, onClose }: Props) {
 
     try {
       for (const fileName of selectedFiles) {
-        const file = files.find((f: any) => f.file_name === fileName)
+        const file = files.find((f) => f.file_name === fileName)
         if (file) {
           await dispatch(removeFile({
             fileName,
@@ -358,12 +358,12 @@ export default function DataSource({ opened, onClose }: Props) {
                   </tr>
                 </thead>
                 <tbody>
-                  {files.map((file: any) => (
+                  {files.map((file) => (
                     <tr key={file.file_name}>
                       <td style={{ display: 'flex', justifyContent: 'center' }}>
                         <Checkbox
                           checked={selectedFiles.includes(file.file_name)}
-                          onChange={(event: any) => handleSelectFile(file.file_name, event.currentTarget.checked)}
+                          onChange={(event) => handleSelectFile(file.file_name, event.currentTarget.checked)}
                         />
                       </td>
                       <td style={{ textAlign: 'center' }}>
@@ -428,12 +428,12 @@ export default function DataSource({ opened, onClose }: Props) {
                   </tr>
                 </thead>
                 <tbody>
-                  {links.map((link: any, index: number) => (
+                  {links.map((link, index) => (
                     <tr key={index}>
                       <td style={{ display: 'flex', justifyContent: 'center' }}>
                         <Checkbox
                           checked={selectedLinks.includes(link)}
-                          onChange={(event: any) => handleSelectLink(link, event.currentTarget.checked)}
+                          onChange={(event) => handleSelectLink(link, event.currentTarget.checked)}
                         />
                       </td>
                       <td style={{ textAlign: 'center' }}>

@@ -3,23 +3,20 @@
 
 import { createAsyncThunk, AsyncThunkPayloadCreator, AsyncThunk } from "@reduxjs/toolkit";
 
-interface ThunkAPIConfig {}
+type ThunkAPIConfig = {
+  rejectValue: unknown;
+};
 
-export const createAsyncThunkWrapper = <Returned, ThunkArg = any>(
+export const createAsyncThunkWrapper = <Returned, ThunkArg = void>(
   type: string,
-  thunk: AsyncThunkPayloadCreator<Returned, ThunkArg>, // <-- very unsure of this - have tried many things here
+  thunk: AsyncThunkPayloadCreator<Returned, ThunkArg, ThunkAPIConfig>,
 ): AsyncThunk<Returned, ThunkArg, ThunkAPIConfig> => {
   return createAsyncThunk<Returned, ThunkArg, ThunkAPIConfig>(
     type,
-    // @ts-ignore
     async (arg, thunkAPI) => {
-      try {
-        // do some stuff here that happens on every action
-        return await thunk(arg, thunkAPI);
-      } catch (err) {
-        // do some stuff here that happens on every error
-        return thunkAPI.rejectWithValue(err);
-      }
+      return Promise.resolve()
+        .then(() => thunk(arg, thunkAPI))
+        .catch((error: unknown) => thunkAPI.rejectWithValue(error));
     },
   );
 };

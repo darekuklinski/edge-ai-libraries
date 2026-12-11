@@ -107,10 +107,13 @@ Before you begin, ensure that you have the following prerequisites:
     - Run the Docker container using the built image:
 
       ```bash
+      export HOST_IP="${HOST_IP:-$(hostname -I | awk '{print $1}')}"
+      export USER_GROUP_ID="$(id -g)"
+      bash scripts/generate_self_signed_cert.sh
       docker compose up
       ```
 7. **Access the Application**:
-    - Open a browser and go to `http://<host-ip>:8101` to access the application dashboard.
+    - Open a browser and go to `https://<host-ip>:8101` to access the application dashboard. The launcher creates a self-signed certificate; trust `certs/chatqna.crt` on the client to remove the browser warning.
 
 ## Verification
 

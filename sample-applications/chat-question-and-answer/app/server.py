@@ -13,14 +13,23 @@ from fastapi import FastAPI
 from fastapi import HTTPException
 from fastapi.responses import RedirectResponse
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, Field, SecretStr, field_validator
+from pydantic import BaseModel, Field, SecretStr, StrictBool, field_validator
 from fastapi.responses import StreamingResponse, JSONResponse
 from sqlalchemy.exc import SQLAlchemyError
 from .chain import process_chunks
 from .web_policy import get_web_rules, save_web_rules, select_web_query
+from .roles import PERMISSIONS, create_role, get_permissions, list_roles, set_user_roles, update_role
+from .web_write import (
+    get_web_write_request,
+    list_web_write_audit,
+    list_web_write_requests,
+    review_web_write_request,
+    submit_web_write_request,
+)
 from .metrics import SystemMonitor
 import httpx
 from typing import Any, List, Literal
+from urllib.parse import urlsplit
 from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
 from fastapi import Depends, Request, Response
 from .account_store import (
@@ -35,9 +44,11 @@ from .account_store import (
     delete_managed_model_record,
     delete_session,
     get_session_user,
+    get_account_profile,
     get_available_models,
     get_default_model_name,
     get_default_model_for_task,
+    get_decision_model_settings,
     get_managed_model_for_removal,
     begin_managed_model_removal,
     cancel_managed_model_removal,
@@ -54,10 +65,14 @@ from .account_store import (
     encrypt_model_download_token,
     get_user_huggingface_token,
     register_managed_model,
+    get_thinking_preference,
+    set_thinking_preference,
     set_default_model,
+    set_decision_model,
     set_account_role,
     sync_installed_models,
     update_managed_model,
+    update_account_profile,
 )
 from .model_lifecycle import ModelLifecycleError, model_lifecycle
 from .system_prompts import (
@@ -112,6 +127,14 @@ class Message(BaseModel):
     content: str
 
 
+class ThinkingBlock(BaseModel):
+    """Represents a thinking process block with metadata"""
+    type: str  # "reasoning" for LLM reasoning, "retrieval" for RAG, "reranking" for reranker, etc.
+    title: str  # Short title for display (e.g., "Retrieving context", "Reranking results")
+    details: str  # Detailed thinking/process information
+    metadata: dict[str, Any] = Field(default_factory=dict)  # Additional metadata (e.g., num_docs, latency_ms)
+
+
 class FileAttachment(BaseModel):
     file_name: str = Field(min_length=1, max_length=255)
     bucket_name: str = Field(min_length=1, max_length=63)
@@ -129,6 +152,7 @@ class WebRuleRequest(BaseModel):
     kind: Literal["url", "phrase"]
     effect: Literal["allow", "deny"]
     value: str = Field(min_length=1, max_length=2048)
+    access: Literal["read", "write"] = "read"
 
 
 class WebRulesRequest(BaseModel):
@@ -152,6 +176,19 @@ class LoginAccountRequest(BaseModel):
 class ChangePasswordRequest(BaseModel):
     current_password: str = Field(min_length=1, max_length=128)
     new_password: str = Field(min_length=8, max_length=128)
+
+
+class AccountProfileRequest(BaseModel):
+    first_name: str | None = Field(default=None, max_length=128)
+    last_name: str | None = Field(default=None, max_length=128)
+    email: str | None = Field(default=None, max_length=254)
+
+    @field_validator("first_name", "last_name", "email", mode="before")
+    @classmethod
+    def normalize_optional_field(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            return value.strip() or None
+        return value
 
 
 class HuggingFaceTokenRequest(BaseModel):
@@ -205,8 +242,33 @@ class DefaultModelRequest(BaseModel):
     model_id: str = Field(min_length=1, max_length=768)
 
 
+class DecisionModelRequest(BaseModel):
+    model_id: str | None = Field(..., max_length=768)
+
+
 class AccountRoleRequest(BaseModel):
     role: Literal["admin", "standard"]
+
+
+class AccessRoleRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=64)
+    permissions: list[str] = Field(max_length=len(PERMISSIONS))
+
+
+class AccessRolePermissionsRequest(BaseModel):
+    permissions: list[str] = Field(max_length=len(PERMISSIONS))
+
+
+class UserAccessRolesRequest(BaseModel):
+    role_ids: list[int] = Field(max_length=100)
+
+
+class WebWriteRequest(BaseModel):
+    acknowledged: StrictBool
+
+
+class WebWriteDecision(BaseModel):
+    decision: Literal["approved", "denied"]
 
 
 class DeleteManagedModelRequest(BaseModel):
@@ -264,26 +326,6 @@ async def health_check():
 
     return result
 
-@app.get("/model")
-async def get_llm_model():
-    """
-    Endpoint to get the current LLM model.
-
-    Returns:
-        The current LLM model.
-    """
-    try:
-        llm_model = await get_default_model_name()
-    except SQLAlchemyError as error:
-        logging.exception("Failed to load the default model")
-        raise HTTPException(status_code=503, detail="Model catalog is unavailable") from error
-    if not llm_model:
-        llm_model = os.getenv("LLM_MODEL")
-    if not llm_model:
-        raise HTTPException(status_code=503, detail="No language model is available")
-    return {"status": "success", "llm_model": llm_model}
-
-
 async def require_user(request: Request) -> dict[str, Any]:
     session_token = request.cookies.get(SESSION_COOKIE_NAME)
     if not session_token:
@@ -291,6 +333,8 @@ async def require_user(request: Request) -> dict[str, Any]:
 
     try:
         user = await get_session_user(session_token)
+        if user:
+            user["permissions"] = list(PERMISSIONS) if user.get("role") == "admin" else await get_permissions(user["id"])
     except SQLAlchemyError as e:
         logging.exception("Failed to validate account session")
         raise HTTPException(
@@ -305,6 +349,121 @@ async def require_admin(user: dict[str, Any] = Depends(require_user)) -> dict[st
     if user.get("role") != "admin":
         raise HTTPException(status_code=403, detail="Administrator access required")
     return user
+
+
+def _system_helper_config() -> tuple[str, str]:
+    url = os.getenv("SYSTEM_MAINTENANCE_URL", "").rstrip("/")
+    token = os.getenv("SYSTEM_MAINTENANCE_TOKEN", "")
+    if not url or len(token) < 32:
+        raise HTTPException(503, "System maintenance is not configured")
+    return url, token
+
+
+def _require_system_origin(request: Request) -> None:
+    allowed = os.getenv("SYSTEM_ALLOWED_ORIGIN", "")
+    if not allowed or request.headers.get("origin") != allowed:
+        raise HTTPException(403, "Invalid maintenance request origin")
+
+
+@app.get("/admin/system")
+async def get_system_status(_admin: dict[str, Any] = Depends(require_admin)):
+    url, token = _system_helper_config()
+    try:
+        async with httpx.AsyncClient(trust_env=False, timeout=15) as client:
+            response = await client.get(f"{url}/status", headers={"Authorization": f"Bearer {token}"})
+            response.raise_for_status()
+            status = response.json()
+    except (httpx.HTTPError, ValueError) as exc:
+        logging.exception("Could not retrieve system status")
+        raise HTTPException(503, "System maintenance helper is unavailable") from exc
+    postgres_url = os.getenv("SYSTEM_POSTGRES_UI_URL", "")
+    parsed = urlsplit(postgres_url)
+    if postgres_url and (parsed.scheme not in {"http", "https"} or not parsed.netloc):
+        logging.error("Invalid SYSTEM_POSTGRES_UI_URL")
+        raise HTTPException(503, "PostgreSQL UI URL is invalid")
+    return {**status, "postgres_ui_url": postgres_url or None}
+
+
+@app.post("/admin/system/{action}", status_code=202)
+async def system_operation(
+    action: Literal["restart", "shutdown"],
+    request: Request,
+    _admin: dict[str, Any] = Depends(require_admin),
+):
+    _require_system_origin(request)
+    url, token = _system_helper_config()
+    try:
+        async with httpx.AsyncClient(trust_env=False, timeout=15) as client:
+            response = await client.post(
+                f"{url}/operation/{action}", headers={"Authorization": f"Bearer {token}"}
+            )
+            if response.status_code == 409:
+                raise HTTPException(409, "A maintenance operation is already in progress")
+            response.raise_for_status()
+            return response.json()
+    except (httpx.HTTPError, ValueError) as exc:
+        logging.exception("Could not initiate system %s", action)
+        raise HTTPException(503, "Could not initiate system maintenance") from exc
+
+
+@app.post("/admin/system-backup")
+async def system_backup(request: Request, _admin: dict[str, Any] = Depends(require_admin)):
+    _require_system_origin(request)
+    url, token = _system_helper_config()
+    client = httpx.AsyncClient(trust_env=False, timeout=httpx.Timeout(30, read=None))
+    try:
+        upstream = await client.send(
+            client.build_request("POST", f"{url}/backup", headers={"Authorization": f"Bearer {token}"}),
+            stream=True,
+        )
+        upstream.raise_for_status()
+    except httpx.HTTPError as exc:
+        await client.aclose()
+        logging.exception("Could not create database backup")
+        raise HTTPException(503, "Could not create database backup") from exc
+
+    async def stream_backup():
+        try:
+            async for chunk in upstream.aiter_bytes():
+                yield chunk
+        finally:
+            await upstream.aclose()
+            await client.aclose()
+
+    return StreamingResponse(
+        stream_backup(),
+        media_type="application/octet-stream",
+        headers={
+            "Content-Disposition": 'attachment; filename="chatqna-postgres.dump"',
+            "Cache-Control": "no-store",
+        },
+    )
+
+
+def has_permission(user: dict[str, Any], permission: str) -> bool:
+    return user.get("role") == "admin" or permission in user.get("permissions", [])
+
+
+def require_permission(permission: str):
+    async def dependency(user: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
+        if not has_permission(user, permission):
+            raise HTTPException(status_code=403, detail=f"Permission required: {permission}")
+        return user
+    return dependency
+
+
+@app.get("/model")
+async def get_llm_model(_user: dict[str, Any] = Depends(require_permission("models.read"))):
+    try:
+        llm_model = await get_default_model_name()
+    except SQLAlchemyError as error:
+        logging.exception("Failed to load the default model")
+        raise HTTPException(status_code=503, detail="Model catalog is unavailable") from error
+    if not llm_model:
+        llm_model = os.getenv("LLM_MODEL")
+    if not llm_model:
+        raise HTTPException(status_code=503, detail="No language model is available")
+    return {"status": "success", "llm_model": llm_model}
 
 
 def _model_download_api_config() -> tuple[str, str]:
@@ -420,6 +579,7 @@ async def register_account(payload: RegisterAccountRequest, response: Response):
         )
         token = await create_session(user["id"])
         set_session_cookie(response, token)
+        user["permissions"] = await get_permissions(user["id"])
         return user
     except ServiceSetupIncomplete as e:
         logging.error(
@@ -447,6 +607,7 @@ async def login_account(payload: LoginAccountRequest, response: Response):
             raise HTTPException(status_code=401, detail="Invalid username or password")
         token = await create_session(user["id"])
         set_session_cookie(response, token)
+        user["permissions"] = list(PERMISSIONS) if user["role"] == "admin" else await get_permissions(user["id"])
         return user
     except ServiceSetupIncomplete as e:
         logging.error(
@@ -468,6 +629,68 @@ async def get_current_user(user: dict[str, Any] = Depends(require_user)):
     return user
 
 
+@app.get("/auth/profile")
+async def get_profile(user: dict[str, Any] = Depends(require_user)):
+    try:
+        profile = await get_account_profile(user["id"])
+    except SQLAlchemyError as error:
+        logging.exception("Failed to load account profile")
+        raise HTTPException(
+            status_code=503, detail="Account storage is unavailable"
+        ) from error
+    if profile is None:
+        raise HTTPException(status_code=404, detail="Account not found")
+    return profile
+
+
+@app.put("/auth/profile")
+async def put_profile(
+    payload: AccountProfileRequest, user: dict[str, Any] = Depends(require_user)
+):
+    try:
+        profile = await update_account_profile(
+            user["id"], payload.first_name, payload.last_name, payload.email
+        )
+    except SQLAlchemyError as error:
+        logging.exception("Failed to update account profile")
+        raise HTTPException(
+            status_code=503, detail="Account storage is unavailable"
+        ) from error
+    if profile is None:
+        raise HTTPException(status_code=404, detail="Account not found")
+    return profile
+
+
+@app.get("/auth/preferences")
+async def get_preferences(user: dict[str, Any] = Depends(require_user)):
+    try:
+        show_thinking = await get_thinking_preference(user["id"])
+        return {"show_thinking_process": show_thinking}
+    except SQLAlchemyError as error:
+        logging.exception("Failed to load user preferences")
+        raise HTTPException(
+            status_code=503, detail="Account storage is unavailable"
+        ) from error
+
+
+class PreferencesRequest(BaseModel):
+    show_thinking_process: bool
+
+
+@app.put("/auth/preferences")
+async def put_preferences(
+    payload: PreferencesRequest, user: dict[str, Any] = Depends(require_user)
+):
+    try:
+        await set_thinking_preference(user["id"], payload.show_thinking_process)
+        return {"show_thinking_process": payload.show_thinking_process}
+    except SQLAlchemyError as error:
+        logging.exception("Failed to update user preferences")
+        raise HTTPException(
+            status_code=503, detail="Account storage is unavailable"
+        ) from error
+
+
 @app.get("/admin/users")
 async def get_admin_users(_admin: dict[str, Any] = Depends(require_admin)):
     try:
@@ -477,6 +700,115 @@ async def get_admin_users(_admin: dict[str, Any] = Depends(require_admin)):
         raise HTTPException(
             status_code=503, detail="Account storage is unavailable"
         ) from error
+
+
+@app.get("/auth/web-write-request")
+async def get_own_web_write_request(user: dict[str, Any] = Depends(require_user)):
+    try:
+        request = await get_web_write_request(user["id"])
+        return {"request": request, "has_access": has_permission(user, "web_access.write")}
+    except SQLAlchemyError as error:
+        logging.exception("Failed to load Web Write request")
+        raise HTTPException(status_code=503, detail="Account storage is unavailable") from error
+
+
+@app.post("/auth/web-write-request", status_code=201)
+async def request_web_write(
+    payload: WebWriteRequest, user: dict[str, Any] = Depends(require_user)
+):
+    if not payload.acknowledged:
+        raise HTTPException(status_code=422, detail="You must acknowledge the risks.")
+    if has_permission(user, "web_access.write"):
+        raise HTTPException(status_code=409, detail="Web Write access is already granted.")
+    try:
+        return await submit_web_write_request(user["id"])
+    except ValueError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    except SQLAlchemyError as error:
+        logging.exception("Failed to submit Web Write request")
+        raise HTTPException(status_code=503, detail="Account storage is unavailable") from error
+
+
+@app.get("/admin/web-write-requests")
+async def get_web_write_requests(_admin: dict[str, Any] = Depends(require_admin)):
+    try:
+        return {"requests": await list_web_write_requests()}
+    except SQLAlchemyError as error:
+        logging.exception("Failed to load Web Write requests")
+        raise HTTPException(status_code=503, detail="Account storage is unavailable") from error
+
+
+@app.put("/admin/web-write-requests/{request_id}")
+async def review_web_write(
+    request_id: int, payload: WebWriteDecision, admin: dict[str, Any] = Depends(require_admin)
+):
+    try:
+        request = await review_web_write_request(request_id, admin["id"], payload.decision)
+        if request is None:
+            raise HTTPException(status_code=404, detail="Request not found.")
+        return request
+    except ValueError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    except SQLAlchemyError as error:
+        logging.exception("Failed to review Web Write request")
+        raise HTTPException(status_code=503, detail="Account storage is unavailable") from error
+
+
+@app.get("/admin/web-write-audit")
+async def get_web_write_audit(_admin: dict[str, Any] = Depends(require_admin)):
+    try:
+        return {"entries": await list_web_write_audit()}
+    except SQLAlchemyError as error:
+        logging.exception("Failed to load Web Write audit log")
+        raise HTTPException(status_code=503, detail="Account storage is unavailable") from error
+
+
+@app.get("/admin/access-roles")
+async def get_access_roles(_admin: dict[str, Any] = Depends(require_admin)):
+    try:
+        roles, memberships = await list_roles()
+        return {"roles": roles, "memberships": memberships, "permissions": PERMISSIONS}
+    except SQLAlchemyError as error:
+        logging.exception("Failed to load access roles")
+        raise HTTPException(status_code=503, detail="Role storage is unavailable") from error
+
+
+@app.post("/admin/access-roles", status_code=201)
+async def post_access_role(payload: AccessRoleRequest, _admin: dict[str, Any] = Depends(require_admin)):
+    try:
+        return await create_role(payload.name, payload.permissions)
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    except SQLAlchemyError as error:
+        logging.exception("Failed to create access role")
+        raise HTTPException(status_code=503, detail="Role storage is unavailable") from error
+
+
+@app.put("/admin/access-roles/{role_id}")
+async def put_access_role(role_id: int, payload: AccessRolePermissionsRequest, _admin: dict[str, Any] = Depends(require_admin)):
+    try:
+        role = await update_role(role_id, payload.permissions)
+        if role is None:
+            raise HTTPException(status_code=404, detail="Role not found.")
+        return role
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    except SQLAlchemyError as error:
+        logging.exception("Failed to update access role")
+        raise HTTPException(status_code=503, detail="Role storage is unavailable") from error
+
+
+@app.put("/admin/users/{user_id}/access-roles")
+async def put_user_access_roles(user_id: int, payload: UserAccessRolesRequest, _admin: dict[str, Any] = Depends(require_admin)):
+    try:
+        if not await set_user_roles(user_id, payload.role_ids):
+            raise HTTPException(status_code=404, detail="User not found.")
+        return {"status": "success"}
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    except SQLAlchemyError as error:
+        logging.exception("Failed to update user access roles")
+        raise HTTPException(status_code=503, detail="Role storage is unavailable") from error
 
 
 @app.post("/admin/users", status_code=201)
@@ -698,7 +1030,7 @@ async def get_conversations(user: dict[str, Any] = Depends(require_user)):
 
 
 @app.get("/models")
-async def list_models(_user: dict[str, Any] = Depends(require_user)):
+async def list_models(_user: dict[str, Any] = Depends(require_permission("models.read"))):
     try:
         return {"models": await get_available_models()}
     except SQLAlchemyError as error:
@@ -707,7 +1039,7 @@ async def list_models(_user: dict[str, Any] = Depends(require_user)):
 
 
 @app.get("/settings/models")
-async def list_managed_models(_user: dict[str, Any] = Depends(require_user)):
+async def list_managed_models(_user: dict[str, Any] = Depends(require_permission("models.read"))):
     try:
         installed_response = await _call_model_download("GET", "/models/available")
         installed_models = installed_response.get("models")
@@ -739,7 +1071,7 @@ async def list_managed_models(_user: dict[str, Any] = Depends(require_user)):
 
 
 @app.get("/settings/web-access")
-async def get_web_access_settings(user: dict[str, Any] = Depends(require_user)):
+async def get_web_access_settings(user: dict[str, Any] = Depends(require_permission("web_access.read"))):
     try:
         return {"rules": await get_web_rules(user["id"])}
     except SQLAlchemyError as error:
@@ -752,7 +1084,16 @@ async def update_web_access_settings(
     payload: WebRulesRequest, user: dict[str, Any] = Depends(require_user)
 ):
     try:
-        return {"rules": await save_web_rules(user["id"], [rule.model_dump() for rule in payload.rules])}
+        can_add = has_permission(user, "web_access.add")
+        can_remove = has_permission(user, "web_access.remove")
+        if not can_add and not can_remove:
+            raise HTTPException(status_code=403, detail="Permission required to change web access rules")
+        return {"rules": await save_web_rules(
+            user["id"], [rule.model_dump() for rule in payload.rules],
+            can_add=can_add, can_remove=can_remove,
+        )}
+    except PermissionError as error:
+        raise HTTPException(status_code=403, detail=str(error)) from error
     except ValueError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
     except SQLAlchemyError as error:
@@ -761,7 +1102,7 @@ async def update_web_access_settings(
 
 
 @app.get("/settings/system-prompts")
-async def get_system_prompt_settings(_admin: dict[str, Any] = Depends(require_admin)):
+async def get_system_prompt_settings(_admin: dict[str, Any] = Depends(require_permission("system_prompt.read"))):
     try:
         prompts, assignments = await list_system_prompts()
         return {"prompts": prompts, "assignments": assignments}
@@ -772,7 +1113,7 @@ async def get_system_prompt_settings(_admin: dict[str, Any] = Depends(require_ad
 
 @app.post("/settings/system-prompts", status_code=201)
 async def create_system_prompt(
-    payload: SystemPromptRequest, _admin: dict[str, Any] = Depends(require_admin)
+    payload: SystemPromptRequest, _admin: dict[str, Any] = Depends(require_permission("system_prompt.add"))
 ):
     try:
         return {"id": await save_system_prompt(payload.name, payload.content)}
@@ -785,7 +1126,7 @@ async def create_system_prompt(
 
 @app.put("/settings/system-prompts/assignments")
 async def put_system_prompt_assignment(
-    payload: SystemPromptAssignmentRequest, _admin: dict[str, Any] = Depends(require_admin)
+    payload: SystemPromptAssignmentRequest, _admin: dict[str, Any] = Depends(require_permission("system_prompt.write"))
 ):
     try:
         await set_prompt_assignment(payload.scope, payload.target, payload.prompt_id)
@@ -799,7 +1140,7 @@ async def put_system_prompt_assignment(
 
 @app.delete("/settings/system-prompts/assignments")
 async def remove_system_prompt_assignment(
-    payload: DeleteSystemPromptAssignmentRequest, _admin: dict[str, Any] = Depends(require_admin)
+    payload: DeleteSystemPromptAssignmentRequest, _admin: dict[str, Any] = Depends(require_permission("system_prompt.remove"))
 ):
     try:
         await delete_prompt_assignment(payload.scope, payload.target)
@@ -813,7 +1154,7 @@ async def remove_system_prompt_assignment(
 
 @app.put("/settings/system-prompts/{prompt_id}")
 async def update_system_prompt(
-    prompt_id: str, payload: SystemPromptRequest, _admin: dict[str, Any] = Depends(require_admin)
+    prompt_id: str, payload: SystemPromptRequest, _admin: dict[str, Any] = Depends(require_permission("system_prompt.write"))
 ):
     try:
         await save_system_prompt(payload.name, payload.content, prompt_id)
@@ -827,7 +1168,7 @@ async def update_system_prompt(
 
 @app.put("/settings/system-prompts/{prompt_id}/default")
 async def make_system_prompt_default(
-    prompt_id: str, _admin: dict[str, Any] = Depends(require_admin)
+    prompt_id: str, _admin: dict[str, Any] = Depends(require_permission("system_prompt.write"))
 ):
     try:
         await set_default_system_prompt(prompt_id)
@@ -841,7 +1182,7 @@ async def make_system_prompt_default(
 
 @app.delete("/settings/system-prompts/{prompt_id}")
 async def remove_system_prompt(
-    prompt_id: str, _admin: dict[str, Any] = Depends(require_admin)
+    prompt_id: str, _admin: dict[str, Any] = Depends(require_permission("system_prompt.remove"))
 ):
     try:
         await delete_system_prompt(prompt_id)
@@ -856,13 +1197,21 @@ async def remove_system_prompt(
 @app.post("/settings/models", status_code=202)
 async def request_managed_model(
     payload: ManagedModelRequest,
-    user: dict[str, Any] = Depends(require_user),
+    user: dict[str, Any] = Depends(require_permission("models.add")),
 ):
     task_to_model_type = {
         "llm": "llm",
         "embedding": "embeddings",
         "reranker": "rerank",
     }
+    try:
+        has_huggingface_token = await has_user_huggingface_token(user["id"])
+    except SQLAlchemyError as error:
+        logging.exception("Failed to load Hugging Face token status for model request")
+        raise HTTPException(
+            status_code=503, detail="Account storage is unavailable"
+        ) from error
+
     try:
         model_id = await register_managed_model(
             payload.model_name,
@@ -898,7 +1247,7 @@ async def request_managed_model(
                         },
                     }
                 ],
-                "credential_user_id": user["id"],
+                "credential_user_id": user["id"] if has_huggingface_token else None,
             },
         )
         job_ids = response.get("job_ids")
@@ -931,7 +1280,7 @@ async def request_managed_model(
 @app.put("/settings/models/default")
 async def update_default_model(
     payload: DefaultModelRequest,
-    _user: dict[str, Any] = Depends(require_user),
+    _user: dict[str, Any] = Depends(require_permission("models.write")),
 ):
     try:
         await set_default_model(payload.model_id)
@@ -940,6 +1289,24 @@ async def update_default_model(
         raise HTTPException(status_code=422, detail=str(error)) from error
     except SQLAlchemyError as error:
         logging.exception("Failed to update default model")
+        raise HTTPException(
+            status_code=503, detail="Model catalog is unavailable"
+        ) from error
+
+
+@app.put("/settings/models/decision")
+async def update_decision_model(
+    payload: DecisionModelRequest,
+    _user: dict[str, Any] = Depends(require_permission("models.write")),
+):
+    try:
+        await set_decision_model(payload.model_id)
+        settings = await get_decision_model_settings()
+        return {"status": "success", "decision_model": settings}
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    except SQLAlchemyError as error:
+        logging.exception("Failed to update decision model")
         raise HTTPException(
             status_code=503, detail="Model catalog is unavailable"
         ) from error
@@ -958,6 +1325,11 @@ async def delete_managed_model(
             raise HTTPException(
                 status_code=409,
                 detail="Change the default model before removing it.",
+            )
+        if model.get("is_decision_model", False):
+            raise HTTPException(
+                status_code=409,
+                detail="Clear the decision model before removing it.",
             )
         if (
             model["status"] != "ready"
@@ -1025,7 +1397,7 @@ async def delete_managed_model(
 async def put_conversation_model(
     conversation_id: str,
     payload: ConversationModelRequest,
-    user: dict[str, Any] = Depends(require_user),
+    user: dict[str, Any] = Depends(require_permission("models.read")),
 ):
     try:
         await set_user_conversation_model(
@@ -1087,7 +1459,7 @@ async def add_timing_to_generator(generator_func, *args, **kwargs):
 @app.post("/chat", response_class=StreamingResponse)
 async def query_chain(
     payload: QuestionRequest,
-    _user: dict[str, Any] = Depends(require_user),
+    _user: dict[str, Any] = Depends(require_permission("models.execute")),
 ):
     try:
         conversation_messages = payload.conversation_messages
@@ -1109,6 +1481,8 @@ async def query_chain(
                 _user["id"], payload.conversation_id
             )
 
+        if payload.allow_web and not has_permission(_user, "web_access.read"):
+            raise HTTPException(status_code=403, detail="Permission required: web_access.read")
         web_rules = await get_web_rules(_user["id"]) if payload.allow_web else []
         web_search = select_web_query(question_text, web_rules) if payload.allow_web else None
 

@@ -53,7 +53,8 @@ COPY --from=python-base /usr/local/lib/python3.11/site-packages /usr/local/lib/p
 COPY --from=python-base /usr/local/bin /usr/local/bin
 
 # Upgrade vulnerable build-time packages to patched versions
-RUN /usr/local/bin/pip install --upgrade pip setuptools wheel jaraco.context
+RUN /usr/local/bin/pip install --no-cache-dir --root-user-action=ignore \
+    --upgrade pip setuptools wheel jaraco.context
 
 # Copy application code
 COPY app ./app
@@ -65,4 +66,4 @@ USER appuser
 
 EXPOSE 8080
 
-CMD uvicorn app.server:app --host 0.0.0.0 --port 8080
+CMD ["uvicorn", "app.server:app", "--host", "0.0.0.0", "--port", "8080"]
