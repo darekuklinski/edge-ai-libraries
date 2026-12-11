@@ -6,6 +6,7 @@ import {
     LineElement,
     Filler,
     Tooltip,
+    type TooltipItem,
 } from "chart.js"
 import { Line } from "react-chartjs-2"
 
@@ -52,7 +53,8 @@ export function MetricCard({ label, value, color, data }: MetricCardProps) {
                 titleColor: "#8899cc",
                 bodyColor: color,
                 callbacks: {
-                    label: (context: any) => `${Math.round(context.parsed.y)}%`,
+                    label: (context: TooltipItem<"line">) =>
+                        context.parsed.y === null ? "" : `${Math.round(context.parsed.y)}%`,
                 },
             },
         },

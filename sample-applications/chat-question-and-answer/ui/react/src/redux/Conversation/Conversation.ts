@@ -15,6 +15,13 @@ export enum MessageRole {
   System = "system",
 }
 
+export interface ThinkingBlock {
+  type: string; // "reasoning", "retrieval", "reranking", etc.
+  title: string; // Short title for display
+  details: string; // Detailed thinking information
+  metadata?: Record<string, unknown>; // Additional metadata
+}
+
 export interface Message {
   role: MessageRole;
   content: string;
@@ -22,6 +29,7 @@ export interface Message {
   conversationId?: string;
   responseTimeMs?: number;
   attachments?: File[];
+  thinkingBlocks?: ThinkingBlock[]; // Thinking process steps
 }
 
 export interface File {

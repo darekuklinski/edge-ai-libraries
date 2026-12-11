@@ -38,9 +38,11 @@ describe("system prompt settings", () => {
 
   afterEach(() => vi.unstubAllGlobals());
 
-  it("only exposes the settings tab to administrators", () => {
+  it("exposes the settings tab to authorized users and administrators", () => {
     const { rerender } = render(<MantineProvider><SettingsPage onBack={vi.fn()} /></MantineProvider>);
     expect(screen.queryByRole("tab", { name: "System prompts" })).toBeNull();
+    rerender(<MantineProvider><SettingsPage onBack={vi.fn()} permissions={["system_prompt.read"]} /></MantineProvider>);
+    expect(screen.getByRole("tab", { name: "System prompts" })).toBeTruthy();
     rerender(<MantineProvider><SettingsPage onBack={vi.fn()} isAdmin /></MantineProvider>);
     expect(screen.getByRole("tab", { name: "System prompts" })).toBeTruthy();
   });
@@ -48,6 +50,7 @@ describe("system prompt settings", () => {
   it("creates and edits prompt instructions", async () => {
     render(<MantineProvider><SystemPromptsTab /></MantineProvider>);
     await screen.findByText("General");
+    fireEvent.click(screen.getByRole("tab", { name: "Add prompt" }));
     fireEvent.change(screen.getByLabelText(/Prompt name/), { target: { value: "New prompt" } });
     fireEvent.change(screen.getByLabelText(/System instructions/), { target: { value: "Custom instructions" } });
     fireEvent.click(screen.getByRole("button", { name: "Save prompt" }));
@@ -68,6 +71,7 @@ describe("system prompt settings", () => {
   it("assigns an exact model and removes a family assignment", async () => {
     render(<MantineProvider><SystemPromptsTab /></MantineProvider>);
     await screen.findByText("General");
+    fireEvent.click(screen.getByRole("tab", { name: "Model and family assignments" }));
     fireEvent.click(screen.getByRole("combobox", { name: "Assignment scope" }));
     fireEvent.click(screen.getByRole("option", { name: "Exact model" }));
     fireEvent.click(screen.getByRole("combobox", { name: "Model" }));
@@ -98,5 +102,27 @@ describe("system prompt settings", () => {
     vi.mocked(client.delete).mockRejectedValueOnce(new Error("failure"));
     fireEvent.click(screen.getByRole("button", { name: "Delete prompt" }));
     expect(await screen.findByText("Could not update system prompt settings. Please try again.")).toBeTruthy();
+  });
+
+  it("keeps a prompt draft when switching sections and opens the editor for read/write users", async () => {
+    const { unmount } = render(<MantineProvider><SystemPromptsTab /></MantineProvider>);
+    await screen.findByText("General");
+    expect(screen.queryByRole("textbox", { name: /Prompt name/ })).toBeNull();
+    fireEvent.click(screen.getByRole("tab", { name: "Add prompt" }));
+    fireEvent.change(screen.getByLabelText(/Prompt name/), { target: { value: "Draft" } });
+    fireEvent.click(screen.getByRole("tab", { name: "Prompts" }));
+    fireEvent.click(screen.getByRole("tab", { name: "Add prompt" }));
+    expect(screen.getByLabelText(/Prompt name/)).toHaveProperty("value", "Draft");
+    unmount();
+
+    render(<MantineProvider><SystemPromptsTab canAdd={false} /></MantineProvider>);
+    await screen.findByText("General");
+    expect(screen.queryByRole("tab", { name: "Add prompt" })).toBeNull();
+    fireEvent.click(screen.getAllByRole("button", { name: "Edit" })[0]);
+    expect(screen.getByRole("tab", { name: "Edit prompt", selected: true })).toBeTruthy();
+    expect(screen.getByLabelText(/Prompt name/)).toHaveProperty("value", "General");
+    fireEvent.click(screen.getByRole("button", { name: "Cancel editing" }));
+    expect(screen.getByRole("tab", { name: "Prompts", selected: true })).toBeTruthy();
+    expect(screen.queryByRole("tab", { name: "Edit prompt" })).toBeNull();
   });
 });

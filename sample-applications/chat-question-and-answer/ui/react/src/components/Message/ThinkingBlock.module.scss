@@ -1,0 +1,65 @@
+// Copyright (C) 2025 Intel Corporation
+// SPDX-License-Identifier: Apache-2.0
+
+.thinkingBlockContainer {
+  margin: 8px 0;
+  border-left: 3px solid var(--mantine-color-blue-3);
+  background-color: var(--mantine-color-blue-0);
+  border-radius: 4px;
+  overflow: hidden;
+}
+
+.thinkingBlockHeader {
+  display: block;
+  width: 100%;
+  padding: 8px 12px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  user-select: none;
+  text-align: left;
+  transition: background-color 0.2s ease;
+
+  &:hover {
+    background-color: var(--mantine-color-blue-1);
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--mantine-color-blue-5);
+    outline-offset: -2px;
+  }
+}
+
+.expandIcon {
+  transition: transform 0.2s ease;
+
+  &.expanded {
+    transform: rotate(90deg);
+  }
+}
+
+.thinkingBlockContent {
+  padding: 8px 12px 12px 32px;
+  background-color: var(--mantine-color-blue-0);
+  border-top: 1px solid var(--mantine-color-blue-2);
+  max-height: 400px;
+  overflow-y: auto;
+
+  &::-webkit-scrollbar {
+    width: 6px;
+  }
+
+  &::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  &::-webkit-scrollbar-thumb {
+    background: var(--mantine-color-gray-4);
+    border-radius: 3px;
+
+    &:hover {
+      background: var(--mantine-color-gray-5);
+    }
+  }
+}

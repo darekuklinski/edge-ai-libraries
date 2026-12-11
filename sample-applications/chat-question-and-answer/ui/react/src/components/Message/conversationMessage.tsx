@@ -4,13 +4,14 @@
 import { DateTime } from "luxon"
 import ReactMarkdown, { type Components } from "react-markdown"
 import remarkGfm from "remark-gfm"
-import { Badge, Group } from "@mantine/core"
+import { Badge, Group, Stack } from "@mantine/core"
 import { IconPaperclip } from "@tabler/icons-react"
 
 import style from "./conversationMessage.module.scss"
 import conversationStyles from "../../styles/components/conversation.module.scss"
-import { File } from "../../redux/Conversation/Conversation"
+import { File, ThinkingBlock as ThinkingBlockType } from "../../redux/Conversation/Conversation"
 import { extractOriginalFilename } from "../../utils/util"
+import { ThinkingBlockComponent } from "./ThinkingBlock"
 
 const isTableRow = (line: string) => line.includes("|")
 
@@ -70,6 +71,8 @@ export interface ConversationMessageProps {
   showBlinkingIndicator?: boolean
   responseTimeMs?: number
   attachments?: File[]
+  thinkingBlocks?: ThinkingBlockType[]
+  showThinking?: boolean
 }
 
 export function ConversationMessage({
@@ -79,6 +82,8 @@ export function ConversationMessage({
   showBlinkingIndicator = false,
   responseTimeMs,
   attachments = [],
+  thinkingBlocks = [],
+  showThinking = false,
 }: ConversationMessageProps) {
   const dateFormat = () => {
     return DateTime.fromJSDate(new Date(date)).toLocaleString(DateTime.DATETIME_MED)
@@ -94,6 +99,14 @@ export function ConversationMessage({
 
       <div className={style.messageContent}>
         <div className={`${style.bubble} ${human ? style.userBubble : style.aiBubble}`}>
+          {!human && showThinking && thinkingBlocks && thinkingBlocks.length > 0 && (
+            <Stack gap="sm" mb="md">
+              {thinkingBlocks.map((block, index) => (
+                <ThinkingBlockComponent key={index} thinkingBlock={block} />
+              ))}
+            </Stack>
+          )}
+
           {human && attachments.length > 0 && (
             <Group gap="xs" mb="xs">
               {attachments.map((attachment) => (

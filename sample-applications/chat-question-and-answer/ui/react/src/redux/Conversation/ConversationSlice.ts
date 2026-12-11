@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { PayloadAction, createSlice, createAsyncThunk } from "@reduxjs/toolkit";
+import axios from "axios";
 import { RootState } from "../store";
 import { fetchEventSource } from "@microsoft/fetch-event-source";
 import {
@@ -13,6 +14,7 @@ import {
   ChatModel,
   File,
   FileUploadResponse,
+  ThinkingBlock,
 } from "./Conversation";
 import { getCurrentTimeStamp, uuidv4, checkHealth } from "../../utils/util";
 import { createAsyncThunkWrapper } from "../thunkUtil";
@@ -31,6 +33,15 @@ import {
 type ConversationHistoryResponse = {
   conversations: Conversation[];
 };
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
+const getErrorMessage = (error: unknown): string =>
+  error instanceof Error ? error.message : "An unknown error occurred";
+
+const getErrorStatus = (error: unknown): number | undefined =>
+  axios.isAxiosError(error) ? error.response?.status : undefined;
 
 export const persistConversationHistory = (conversations: Conversation[]) =>
   client.put(
@@ -316,7 +327,7 @@ export const ConversationSlice = createSlice({
 
 export const fetchModelName = createAsyncThunkWrapper(
   "conversation/fetchModelName",
-  async (_, { }) => {
+  async () => {
     const response = await client.get(MODEL_URL);
     console.log("Fetched model name:", response);
     return response.data.llm_model || "Unknown Model";
@@ -365,13 +376,14 @@ export const fetchInitialFiles = createAsyncThunk(
           status: response.status,
         });
       }
-    } catch (error: any) {
-      if (error.response?.status === 404) {
+    } catch (error: unknown) {
+      const status = getErrorStatus(error);
+      if (status === 404) {
         return { data: [] as File[], status: 404 };
       }
       return rejectWithValue({
-        message: error.message || 'An unknown error occurred',
-        status: error.response?.status || 500,
+        message: getErrorMessage(error),
+        status: status || 500,
       });
     }
   },
@@ -390,9 +402,9 @@ export const fetchInitialLinks = createAsyncThunk(
           status: response.status,
         });
       }
-    } catch (error: any) {
+    } catch (error: unknown) {
       return rejectWithValue({
-        message: error.message || 'An unknown error occurred',
+        message: getErrorMessage(error),
         status: 500,
       });
     }
@@ -426,10 +438,10 @@ export const removeFile = createAsyncThunk(
           message: response.data.message || 'File deletion failed',
         });
       }
-    } catch (error: any) {
+    } catch (error: unknown) {
       return rejectWithValue({
         status: 500,
-        message: error.message || 'An unknown error occurred',
+        message: getErrorMessage(error),
       });
     }
   },
@@ -457,10 +469,10 @@ export const removeAllFiles = createAsyncThunk(
           message: response.data.message || 'Delete failed',
         });
       }
-    } catch (error: any) {
+    } catch (error: unknown) {
       return rejectWithValue({
         status: 500,
-        message: error.message || 'An unknown error occurred',
+        message: getErrorMessage(error),
       });
     }
   },
@@ -489,10 +501,10 @@ export const removeLink = createAsyncThunk(
           message: response.data.message || 'Link deletion failed',
         });
       }
-    } catch (error: any) {
+    } catch (error: unknown) {
       return rejectWithValue({
         status: 500,
-        message: error.message || 'An unknown error occurred',
+        message: getErrorMessage(error),
       });
     }
   },
@@ -517,10 +529,10 @@ export const removeAllLinks = createAsyncThunk(
           message: response.data.message || 'Delete failed',
         });
       }
-    } catch (error: any) {
+    } catch (error: unknown) {
       return rejectWithValue({
         status: 500,
-        message: error.message || 'An unknown error occurred',
+        message: getErrorMessage(error),
       });
     }
   },
@@ -528,7 +540,7 @@ export const removeAllLinks = createAsyncThunk(
 
 export const submitDataSourceURL = createAsyncThunkWrapper(
   "conversation/submitDataSourceURL",
-  async ({ link_list }: { link_list: string[] }, { }) => {
+  async ({ link_list }: { link_list: string[] }) => {
     notifications.show({
       id: "submit-url",
       message: "Submitting URLs...",
@@ -651,6 +663,7 @@ export const doConversation = createAsyncThunk(
     let responseTimeMs: number | undefined;
     let result = "";
     let firstTokenReceived = false;
+    const thinkingBlocks: ThinkingBlock[] = [];
     try {
       await fetchEventSource(CHAT_QNA_URL, {
         method: "POST",
@@ -666,20 +679,16 @@ export const doConversation = createAsyncThunk(
             return;
           }
 
-          let errorBody: any = null;
-
-          try {
-            errorBody = await response.json();
-          } catch {
-            errorBody = null;
-          }
+          const errorBody: unknown = await response.json().catch(() => undefined);
 
           console.error("Chat request failed:", response.status, response.statusText, errorBody);
 
+          const errorDetails = isRecord(errorBody) ? errorBody : {};
+          const nestedError = isRecord(errorDetails.error) ? errorDetails.error : {};
           const errorMessage =
-            errorBody?.error?.message ||
-            errorBody?.message ||
-            errorBody?.detail ||
+            (typeof nestedError.message === "string" && nestedError.message) ||
+            (typeof errorDetails.message === "string" && errorDetails.message) ||
+            (typeof errorDetails.detail === "string" && errorDetails.detail) ||
             `${response.status} ${response.statusText}`;
 
           throw new Error(errorMessage);
@@ -687,6 +696,27 @@ export const doConversation = createAsyncThunk(
         onmessage(msg) {
           if (msg?.data != "[DONE]") {
             try {
+              // Check for thinking blocks first
+              if (msg.data.includes("__THINKING__")) {
+                try {
+                  const thinkingMatch = msg.data.match(/__THINKING__(.+)/);
+                  if (thinkingMatch && thinkingMatch[1]) {
+                    const thinkingData = JSON.parse(thinkingMatch[1]);
+                    if (thinkingData.type === "thinking" && thinkingData.data) {
+                      thinkingBlocks.push({
+                        type: thinkingData.data.thinking_type,
+                        title: thinkingData.data.title,
+                        details: thinkingData.data.details,
+                        metadata: thinkingData.data.metadata || {},
+                      });
+                    }
+                  }
+                } catch (e) {
+                  console.error("Failed to parse thinking block:", e);
+                }
+                return;
+              }
+              
               // Keep blinking indicator active throughout streaming - it will stop in onclose() once streaming ends
               const parsedMetadata = tryParseResponseMetadata(msg.data);
 
@@ -767,6 +797,7 @@ export const doConversation = createAsyncThunk(
                 content: result,
                 time: getCurrentTimeStamp(),
                 responseTimeMs,
+                thinkingBlocks,
               }
             })
           );

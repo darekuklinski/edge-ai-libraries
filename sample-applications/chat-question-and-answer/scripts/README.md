@@ -9,13 +9,14 @@ is not implemented.
 1. From `sample-applications/chat-question-and-answer`, copy `.env.example` to
    `.env`.
 2. Run `./easy-deploy.sh` from the sample directory and choose `deploy` (or run
-   `./easy-deploy.sh deploy` directly). The launcher asks for a
-   Hugging Face token (optional for public models), target device, and initial
-   admin password if they are not configured. On first setup, the admin
-   password is entered twice and provisions the `admin` account; it must be
-   8-128 characters. Redeployment does not change an existing admin password.
+   `./easy-deploy.sh deploy` directly). The launcher asks for the target device
+   and initial admin password if they are not configured. On first setup, the
+   admin password is entered twice and provisions the `admin` account; it must
+   be 8-128 characters. Redeployment does not change an existing admin password.
    Missing token-encryption and model-service authentication keys are generated
    and saved to `.env` on the first launch.
+   After deployment, sign in and use Settings > Hugging Face to save a token for
+   gated or private model downloads.
 
 Compose named volumes survive `podman compose down` and `podman system prune
 -af`; an existing PostgreSQL volume keeps its admin account and password. The
@@ -43,9 +44,9 @@ permanently deletes ChatQnA database and object-store data.
 
 For unattended use, set `DEVICE` and `CHATQNA_ADMIN_PASSWORD` in `.env` or the
 process environment before running `./easy-deploy.sh deploy`. Set
-`HUGGINGFACEHUB_API_TOKEN` only when using gated/private models. Environment
-values override `.env`; missing required values cause a non-interactive run to
-exit with an error instead of prompting.
+the token in the UI after deployment if you need gated or private models.
+Environment values override `.env`; missing required values cause a
+non-interactive run to exit with an error instead of prompting.
 
 The launcher installs missing host utilities. If no usable container runtime
 is installed, it installs Podman and the distro's Podman Compose provider. It
@@ -62,11 +63,46 @@ For Podman, the launcher prefixes unqualified backend and UI image names with
 `localhost/` so Compose uses the locally built images instead of pulling from a
 remote registry.
 
+### System maintenance (opt-in, rootless Podman)
+
+Set `SYSTEM_MAINTENANCE_ENABLED=true` in `.env` to start the Admin > System
+helper with the launcher. The feature is Podman-only; it uses the rootless
+Podman API socket and is not included in Docker deployments. The launcher
+starts `podman.socket` if needed, uses the socket under `XDG_RUNTIME_DIR`,
+derives the project label and HTTPS origin, and generates a unique
+`SYSTEM_MAINTENANCE_TOKEN` if one is not already set. The token is stored in
+the mode-600 `.env` file. `SYSTEM_ALLOWED_ORIGIN` can override the exact
+browser origin (HTTPS on port 8101), and `SYSTEM_POSTGRES_UI_URL` is an
+optional link to an existing independently authenticated PostgreSQL UI.
+
+The helper has no published port, drops all Linux capabilities, runs as the
+host user, and receives the Podman socket as a read-only bind mount. Under
+SELinux it uses the existing `container_runtime_t` type: the default
+`container_t` was denied access to the rootless socket, while the
+`container_runtime_t` helper successfully connected. It does not use
+`label=disable`, and no custom SELinux policy module is required on the tested
+host. The runtime type is broader than `container_t`, so keep the helper
+isolated to this one service and do not add host mounts. The helper filters
+operations to the configured Compose project, but the socket itself grants
+the helper process control over all resources available to that rootless
+Podman user. Enable it only when this tradeoff is acceptable, keep the token
+private, restrict application access, and use HTTPS. The installer adds
+`docker-compose.maintenance.yaml` only when the feature is enabled. To disable
+it, set `SYSTEM_MAINTENANCE_ENABLED=false` and rerun the launcher; this removes
+the helper from the deployment.
+
+Shutdown stops the application and maintenance helper. Start the stack again
+from the host. A restart leaves the maintenance helper running so it can start
+the application services again. Components without health checks are reported
+as running rather than healthy.
+
 The launcher starts the full Compose stack in detached mode and waits up to 30
 minutes for the API and inference services to become healthy. Inspect services
 with `podman compose ps` and follow logs with `podman compose logs -f` (use
 `docker compose` if Docker was selected). Run commands inside a service with
 `podman exec -it <container> <command>` or `docker exec`.
-The application is served at `http://<host-ip>:8101`. The first model download
+The application is served at `https://<host-ip>:8101`. The launcher generates
+a self-signed certificate; trust `certs/chatqna.crt` on the client to remove
+the browser warning. The first model download
 and conversion may take a long time. Configure proxy and firewall settings
 yourself if required.

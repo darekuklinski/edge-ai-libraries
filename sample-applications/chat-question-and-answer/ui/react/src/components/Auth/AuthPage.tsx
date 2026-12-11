@@ -12,6 +12,7 @@ export type Account = {
   id: number;
   username: string;
   role: "admin" | "standard";
+  permissions: string[];
 };
 
 type AuthPageProps = {

@@ -1,6 +1,7 @@
 # Compose reads .env for interpolation; the Fedora runner also passes it explicitly.
 services:
   nginx:
+    container_name: chatqna-reverse-proxy
     image: nginxinc/nginx-unprivileged:latest
     ports:
       - "8101:8101"
@@ -12,6 +13,17 @@ services:
         bind:
           create_host_path: false
           selinux: Z
+      - type: bind
+        source: ./certs
+        target: /etc/nginx/certs
+        read_only: true
+        bind:
+          create_host_path: false
+          selinux: Z
+    group_add:
+      - ${NGINX_CERT_GROUP_ADD:-${USER_GROUP_ID:-1000}}
+    # Preserve the host certificate group mapping for rootless Podman.
+    userns_mode: ${CONTAINER_USERNS_MODE:-host}
     depends_on:
       - chatqna 
       - chatqna-ui
@@ -19,6 +31,7 @@ services:
     networks:
       - my_network
   chatqna:
+    container_name: chatqna-backend-api
     image: ${BE_IMAGE_NAME}
     build:
       context: .
@@ -39,6 +52,9 @@ services:
       - HF_TOKEN_ENCRYPTION_KEY=${HF_TOKEN_ENCRYPTION_KEY:-}
       - MODEL_DOWNLOAD_SERVICE_TOKEN=${MODEL_DOWNLOAD_SERVICE_TOKEN:-}
       - MODEL_DOWNLOAD_TOKEN_EXCHANGE_KEY=${MODEL_DOWNLOAD_TOKEN_EXCHANGE_KEY:-}
+      - WEB_MCP_SERVER_URL=${WEB_MCP_SERVER_URL:-}
+      - WEB_MCP_SEARCH_TOOL=${WEB_MCP_SEARCH_TOOL:-search}
+      - WEB_MCP_AUTH_TOKEN=${WEB_MCP_AUTH_TOKEN:-}
       - LLM_MODEL=${LLM_MODEL}
       - RERANKER_MODEL=${RERANKER_MODEL}
       - RERANKER_BACKEND=ovms
@@ -56,7 +72,7 @@ services:
       - OVMS_ACTIVE_CONFIG_PATH=/runtime-config/config_active.json
       - OVMS_MODEL_BASE_PATH=/workspace/models
       - OVMS_REST_URL=http://ovms-service:8080
-      - AUTH_COOKIE_SECURE=${AUTH_COOKIE_SECURE:-false}
+      - AUTH_COOKIE_SECURE=${AUTH_COOKIE_SECURE:-true}
       #- HOST_IP=${HOST_IP}
     networks:
       - my_network
@@ -70,7 +86,7 @@ services:
       - "${SSL_CERTIFICATES_PATH:-/etc/ssl/certs}:/etc/ssl/certs"
   pgvector:
     image: pgvector/pgvector:pg18
-    container_name: pgvector_db
+    container_name: chatqna-vector-database
     environment:
       - POSTGRES_USER=${PGVECTOR_USER}
       - POSTGRES_PASSWORD=${PGVECTOR_PASSWORD}
@@ -88,9 +104,12 @@ services:
       timeout: 5s
       retries: 5
     networks:
-      - my_network
+      my_network:
+        aliases:
+          - pgvector_db
 
   minio-server:
+    container_name: chatqna-object-storage
     image: docker.io/rustfs/rustfs:1.0.3
     environment:
       RUSTFS_ACCESS_KEY: ${MINIO_ROOT_USER:?error}
@@ -113,7 +132,7 @@ services:
     build:
       context: ../../microservices/document-ingestion/pgvector
       dockerfile: docker/Dockerfile
-    container_name: dataprep_pgvector
+    container_name: chatqna-document-ingestion
     environment:
       no_proxy: ${no_proxy},tei-embedding-service,minio-server,chatqna,ovms-service
       https_proxy: ${https_proxy}
@@ -127,8 +146,8 @@ services:
       CHUNK_SIZE: ${CHUNK_SIZE}
       CHUNK_OVERLAP: ${CHUNK_OVERLAP}
       BATCH_SIZE: ${BATCH_SIZE}
-      HUGGINGFACEHUB_API_TOKEN: ${HUGGINGFACEHUB_API_TOKEN}
-      HF_TOKEN: ${HUGGINGFACEHUB_API_TOKEN}
+      HUGGINGFACEHUB_API_TOKEN: ${HUGGINGFACEHUB_API_TOKEN:-}
+      HF_TOKEN: ${HUGGINGFACEHUB_API_TOKEN:-}
       MINIO_HOST: minio-server
       MINIO_API_PORT: ${MINIO_API_PORT:-9000}
       MINIO_ACCESS_KEY: ${MINIO_ROOT_USER:?error}
@@ -146,11 +165,9 @@ services:
 
   chatqna-ui:
     image: ${FE_IMAGE_NAME}
-    container_name: chatqna-ui
+    container_name: chatqna-web-ui
     build:
       context: ./ui/react/
-    ports:
-      - "5173:8101"
     networks:
       - my_network
     environment:
@@ -167,12 +184,12 @@ services:
     build:
       context: ../../microservices/metrics-manager
       dockerfile: Dockerfile
-    container_name: metrics-manager
+    container_name: chatqna-metrics-manager
     # Supervisor and Telegraf need root inside the container; Podman's keep-id
     # namespace otherwise starts this service as the host UID.
     user: "0:0"
-    privileged: ${PRIVILEGED:-true}
-    apparmor: ${APPARMOR:-unconfined}
+    # Keep this a YAML boolean; podman-compose treats interpolated "false" as truthy.
+    privileged: false
     userns_mode: ${CONTAINER_USERNS_MODE:-host}
     environment:
       - METRICS_PORT=9090
@@ -185,9 +202,12 @@ services:
       - "${HOST_TELEGRAF_PORT:-9273}:9273"
       - "${HOST_TELEGRAF_HTTP_PORT:-8186}:8186"
     group_add:
-      - ${RENDER_DEVICE_GID:-0}
-    security_opt:
-      - apparmor:unconfined
+      - ${METRICS_DEVICE_GROUP_ADD:-${RENDER_DEVICE_GID:-0}}
+    # intel_gpu_top needs perf_event_open; no other capability is required.
+    cap_add:
+      - PERFMON
+    cap_drop:
+      - ALL
     devices:
       - "/dev/dri:/dev/dri"
     volumes:
@@ -215,12 +235,12 @@ services:
       args:
         UID: ${HOST_UID:-1000}
         GID: ${USER_GROUP_ID:-1000}
-    container_name: model-download
+    container_name: chatqna-model-downloader
     userns_mode: ${CONTAINER_USERNS_MODE:-host}
     command: ["--plugins", "${MODEL_DOWNLOAD_PLUGINS:-all}"]
     environment:
       - no_proxy=${no_proxy:-},model-download,chatqna,host.containers.internal
-      - HF_HUB_ENABLE_HF_TRANSFER=1
+      - HF_XET_HIGH_PERFORMANCE=1
       - HF_TOKEN=${HUGGINGFACEHUB_API_TOKEN:-}
       - HUGGINGFACEHUB_API_TOKEN=${HUGGINGFACEHUB_API_TOKEN:-}
       - CHATQNA_TOKEN_EXCHANGE_URL=http://chatqna:8080
@@ -228,6 +248,7 @@ services:
       - MODEL_DOWNLOAD_TOKEN_EXCHANGE_KEY=${MODEL_DOWNLOAD_TOKEN_EXCHANGE_KEY:-}
       - LLM_MODEL=${LLM_MODEL}
       - EMBEDDING_MODEL_NAME=${EMBEDDING_MODEL_NAME}
+      - RERANKER_MODEL=${RERANKER_MODEL}
       - STARTUP_MODELS_CONFIG=/opt/startup-models.yaml
       - ENABLED_PLUGINS=${MODEL_DOWNLOAD_PLUGINS:-all}
       - MODEL_PATH=/opt/models
@@ -259,6 +280,7 @@ services:
       - my_network
 
   ovms-config-init:
+    container_name: chatqna-ovms-config-init
     image: ${BE_IMAGE_NAME}
     profiles:
       - OVMS
@@ -287,7 +309,7 @@ services:
     image: opea/vllm-openvino:latest
     profiles:
       - VLLM
-    container_name: vllm-openvino-server
+    container_name: chatqna-vllm-openvino
     ports:
       - "8080:80"
     volumes:
@@ -298,7 +320,7 @@ services:
       - no_proxy=${no_proxy}
       - http_proxy=${http_proxy}
       - https_proxy=${https_proxy}
-      - HUGGING_FACE_HUB_TOKEN=${HUGGINGFACEHUB_API_TOKEN}
+      - HUGGING_FACE_HUB_TOKEN=${HUGGINGFACEHUB_API_TOKEN:-}
       - LLM_MODEL=${LLM_MODEL}
       - VLLM_CPU_KVCACHE_SPACE=${KVCACHE_SPACE}
       - VLLM_OPENVINO_KVCACHE_SPACE=${KVCACHE_SPACE}
@@ -338,13 +360,13 @@ services:
     command: --model-id ${LLM_MODEL} --cuda-graphs 0
     profiles:
       - TGI
-    container_name: text-generation
+    container_name: chatqna-text-generation-inference
     environment:
       - no_proxy=${no_proxy}
       - http_proxy=${http_proxy}
       - https_proxy=${https_proxy}
-      - HUGGINGFACEHUB_API_TOKEN=${HUGGINGFACEHUB_API_TOKEN}
-      - HF_TOKEN=${HUGGINGFACEHUB_API_TOKEN}
+      - HUGGINGFACEHUB_API_TOKEN=${HUGGINGFACEHUB_API_TOKEN:-}
+      - HF_TOKEN=${HUGGINGFACEHUB_API_TOKEN:-}
       - HUGGINGFACE_HUB_CACHE=/root/.cache/huggingface/hub
     ports:
       - "8080:80"
@@ -361,7 +383,7 @@ services:
 
   ovms-service:
     image: openvino/model_server:${OVMS_RELEASE_TAG:-latest}
-    container_name: ovms-service
+    container_name: chatqna-ovms-cpu
     profiles:
       - OVMS
     environment:
@@ -376,7 +398,7 @@ services:
       - "9300:9300"
       - "8300:8080"
     volumes:
-      - "${MODEL_PATH:-./ovms/models}:/workspace/models:rw,z"
+      - "${MODEL_PATH:-./ovms/models}:/workspace/models:ro,z"
       - ovms-runtime-config:/runtime-config:ro
     depends_on:
       ovms-config-init:
@@ -388,6 +410,7 @@ services:
       interval: 30s
       timeout: 10s
       retries: 3
+    restart: unless-stopped
     command: [ "--port", "9300", "--rest_port", "8080", "--log_level", "DEBUG", "--config_path", "/runtime-config/config_active.json" ]
     networks:
       - my_network
@@ -397,7 +420,7 @@ services:
     image: ghcr.io/huggingface/text-embeddings-inference:cpu-1.9.4
     profiles:
       - TEI
-    container_name: tei-embedding-service
+    container_name: chatqna-text-embedding-inference
     ports:
       - "6006:80"
     volumes:
@@ -416,7 +439,7 @@ services:
 
   ovms-service-gpu:
     image: openvino/model_server:${OVMS_RELEASE_TAG_GPU:-latest-gpu}
-    container_name: ovms-service
+    container_name: chatqna-ovms-gpu
     profiles:
       - GPU-OVMS
     environment:
@@ -431,7 +454,7 @@ services:
       - "9300:9300"
       - "8300:8080"
     volumes:
-      - "${MODEL_PATH:-./ovms/models}:/workspace/models:rw,z"
+      - "${MODEL_PATH:-./ovms/models}:/workspace/models:ro,z"
       - ovms-runtime-config:/runtime-config:ro
     depends_on:
       ovms-config-init:
@@ -447,9 +470,12 @@ services:
       interval: 30s
       timeout: 10s
       retries: 3
+    restart: unless-stopped
     command: [ "--port", "9300", "--rest_port", "8080", "--log_level", "DEBUG", "--config_path", "/runtime-config/config_active.json" ]
     networks:
-      - my_network
+      my_network:
+        aliases:
+          - ovms-service
 
 networks:
   my_network:

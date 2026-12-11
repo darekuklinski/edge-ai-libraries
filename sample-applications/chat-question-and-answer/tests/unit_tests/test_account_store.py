@@ -74,10 +74,75 @@ def test_ensure_tables_reconciles_configured_model_placeholders(monkeypatch):
     ]
     assert any("ADD COLUMN IF NOT EXISTS role TEXT" in statement for statement, _ in calls)
     assert any(
+        all(f"ADD COLUMN IF NOT EXISTS {name}" in statement for name in ("first_name", "last_name", "email"))
+        for statement, _ in calls
+    )
+    assert any(
         "SET role = 'admin'" in statement and "WHERE username = 'admin'" in statement
         for statement, _ in calls
     )
     assert calls[-2:] == [("merge duplicates", None), ("merge placeholders", None)]
+
+
+def test_account_profile_persists_per_user_and_can_be_cleared(monkeypatch):
+    from sqlalchemy import create_engine, text
+
+    engine = create_engine("sqlite://")
+    with engine.begin() as connection:
+        connection.execute(text(
+            "CREATE TABLE chat_users (id INTEGER PRIMARY KEY, first_name TEXT, last_name TEXT, email TEXT)"
+        ))
+        connection.execute(text("INSERT INTO chat_users (id) VALUES (1), (2)"))
+
+    class AsyncConnection:
+        def __init__(self, context):
+            self.context = context
+
+        async def __aenter__(self):
+            self.connection = self.context.__enter__()
+            return self
+
+        async def __aexit__(self, exc_type, exc_value, traceback):
+            return self.context.__exit__(exc_type, exc_value, traceback)
+
+        async def execute(self, statement, params):
+            return self.connection.execute(statement, params)
+
+    class FakeEngine:
+        def connect(self):
+            return AsyncConnection(engine.connect())
+
+        def begin(self):
+            return AsyncConnection(engine.begin())
+
+    async def ensure_tables():
+        return None
+
+    async def check():
+        assert await account_store.get_account_profile(1) == {
+            "first_name": None, "last_name": None, "email": None,
+        }
+        saved = await account_store.update_account_profile(1, "Ada", "Lovelace", "ada@example.com")
+        assert saved == {"first_name": "Ada", "last_name": "Lovelace", "email": "ada@example.com"}
+        assert await account_store.get_account_profile(1) == saved
+        assert await account_store.get_account_profile(2) == {
+            "first_name": None, "last_name": None, "email": None,
+        }
+        assert await account_store.update_account_profile(1, None, None, None) == {
+            "first_name": None, "last_name": None, "email": None,
+        }
+        assert await account_store.get_account_profile(1) == {
+            "first_name": None, "last_name": None, "email": None,
+        }
+        assert await account_store.get_account_profile(99) is None
+        assert await account_store.update_account_profile(99, None, None, None) is None
+
+    monkeypatch.setattr(account_store, "_ensure_tables", ensure_tables)
+    monkeypatch.setattr(account_store, "_get_engine", lambda: FakeEngine())
+    try:
+        asyncio.run(check())
+    finally:
+        engine.dispose()
 
 
 def test_last_administrator_cannot_be_downgraded(monkeypatch):

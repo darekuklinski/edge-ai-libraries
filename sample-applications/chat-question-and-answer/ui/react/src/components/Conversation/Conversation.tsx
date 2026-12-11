@@ -40,18 +40,21 @@ import DataSource from '../Drawer/DataSource'
 import { ConversationSideBar } from './ConversationSideBar'
 import { notifications } from '@mantine/notifications'
 import { MAX_FILE_SIZE, plainAcceptedFormat } from '../../utils/constant'
+import client from '../../utils/client'
+import { PREFERENCES_URL } from '../../config'
 
 
 type ConversationProps = {
   title:string
+  canReadModels?: boolean
+  canExecuteModels?: boolean
+  canReadWeb?: boolean
 }
 
-const Conversation = ({ title }: ConversationProps) => {
-
-  title = title //fix this
+const Conversation = ({ canReadModels = true, canExecuteModels = true, canReadWeb = true }: ConversationProps) => {
   const [prompt, setPrompt] = useState<string>("")
   const [allowWeb, setAllowWeb] = useState(false)
-  const [hasLLMResponse, setHasLLMResponse] = useState<boolean>(false)
+  const [showThinking, setShowThinking] = useState(false)
   const [attachmentPickerOpened, setAttachmentPickerOpened] = useState(false)
   const [localFile, setLocalFile] = useState<globalThis.File | null>(null)
   const [pendingAttachments, setPendingAttachments] = useState<DataSourceFile[]>([])
@@ -74,12 +77,15 @@ const Conversation = ({ title }: ConversationProps) => {
     isWaitingForFirstToken,
   } = useAppSelector(conversationSelector)
   const dispatch = useAppDispatch();
-  const selectedConversation = conversations.find((x: any) => x.conversationId === selectedConversationId)
+  const selectedConversation = conversations.find((x) => x.conversationId === selectedConversationId)
+  const hasLLMResponse = selectedConversation?.Messages.some(
+    (message) => message.role === MessageRole.Assistant,
+  ) ?? false;
   const isAnyConversationWaitingForFirstToken = Object.values(isWaitingForFirstToken).some(Boolean)
 
-  const selectedModel =
+  const selectedModel = canReadModels ? (
     models.find((model) => model.id === (selectedConversation ? selectedConversation.modelId : draftModelId)) ??
-    models.find((model) => model.is_default);
+    models.find((model) => model.is_default)) : undefined;
   const displayedModelName = selectedModel?.display_name ?? modelName;
   const LLM_MODEL_URL = `https://huggingface.co/${selectedModel?.model_name ?? modelName}`;
 
@@ -89,24 +95,30 @@ const Conversation = ({ title }: ConversationProps) => {
 
   // Fetch model name
   useEffect(() => {
-    dispatch(fetchModelName(undefined));
-    dispatch(fetchAvailableModels());
-  }, [dispatch]);
+    if (canReadModels) {
+      dispatch(fetchModelName(undefined));
+      dispatch(fetchAvailableModels());
+    }
+  }, [dispatch, canReadModels]);
+
+  // Load user preferences including thinking display preference
+  useEffect(() => {
+    const loadPreferences = async () => {
+      try {
+        const response = await client.get<{ show_thinking_process: boolean }>(PREFERENCES_URL);
+        setShowThinking(response.data.show_thinking_process);
+      } catch (error) {
+        console.error("Failed to load user preferences:", error);
+      }
+    };
+    void loadPreferences();
+  }, []);
 
   useEffect(() => {
     setAllowWeb(false);
   }, [selectedConversationId]);
 
   // Check if we have any LLM responses to show model name
-  useEffect(() => {
-    if (selectedConversation && selectedConversation.Messages.length > 0 &&
-      selectedConversation.Messages.some((msg: any) => msg.role === MessageRole.Assistant)) {
-      setHasLLMResponse(true);
-    } else {
-      setHasLLMResponse(false); // for new conversation do not display model name
-    }
-  }, [selectedConversation?.Messages]);
-
   useEffect(() => {
     if (!attachmentPickerOpened) {
       return
@@ -124,7 +136,7 @@ const Conversation = ({ title }: ConversationProps) => {
     left.file_name === right.file_name && left.bucket_name === right.bucket_name
 
   const handleSubmit = async () => {
-    if (!prompt.trim() || isUploading || modelSelectionPending) {
+    if (!canExecuteModels || !prompt.trim() || isUploading || modelSelectionPending) {
       return
     }
 
@@ -295,7 +307,7 @@ const Conversation = ({ title }: ConversationProps) => {
               </div>
             )}
 
-            {selectedConversation?.Messages.map((message: any, index: number) => {
+            {selectedConversation?.Messages.map((message, index: number) => {
               return (
                 <ConversationMessage
                   key={`${message.role}_${message.time}_${index}`}
@@ -304,6 +316,8 @@ const Conversation = ({ title }: ConversationProps) => {
                   message={message.content}
                   responseTimeMs={message.responseTimeMs}
                   attachments={message.attachments}
+                  thinkingBlocks={message.thinkingBlocks}
+                  showThinking={message.role === MessageRole.Assistant && showThinking}
                 />
               )
             })}
@@ -316,6 +330,8 @@ const Conversation = ({ title }: ConversationProps) => {
                 human={false}
                 message={onGoingResults?.[selectedConversationId] || ""}
                 showBlinkingIndicator={isGenerating[selectedConversationId]}
+                thinkingBlocks={[]}
+                showThinking={false}
               />
             )}
 
@@ -329,7 +345,7 @@ const Conversation = ({ title }: ConversationProps) => {
           </div>
 
           <div className={styleClasses.conversationActions}>
-            {(!selectedConversation || selectedConversation.Messages.length === 0) && models.length > 0 && (
+            {canReadModels && (!selectedConversation || selectedConversation.Messages.length === 0) && models.length > 0 && (
               <Select
                 label="Language model"
                 aria-label="Language model"
@@ -347,7 +363,7 @@ const Conversation = ({ title }: ConversationProps) => {
                 mb="sm"
               />
             )}
-            <Tooltip label="Allow and deny rules for URLs and search phrases can be configured in Settings → Web access." multiline w={280}>
+            {canReadWeb && <Tooltip label="Allow and deny rules for URLs and search phrases can be configured in Settings → Web access." multiline w={280}>
               <Checkbox
                 label="Allow web"
                 checked={allowWeb}
@@ -355,7 +371,8 @@ const Conversation = ({ title }: ConversationProps) => {
                 disabled={modelSelectionPending}
                 mb="sm"
               />
-            </Tooltip>
+            </Tooltip>}
+            {!canExecuteModels && <Text size="sm" c="dimmed">You do not have permission to use models. Contact an administrator.</Text>}
             {pendingAttachments.length > 0 && (
               <Group gap="xs" mb="xs">
                 {pendingAttachments.map((file) => (
@@ -389,7 +406,7 @@ const Conversation = ({ title }: ConversationProps) => {
               onKeyDown={handleKeyDown}
               onChange={handleChange}
               value={prompt}
-              disabled={modelSelectionPending}
+              disabled={modelSelectionPending || !canExecuteModels}
               autosize
               minRows={1}
               maxRows={4}
@@ -457,7 +474,7 @@ const Conversation = ({ title }: ConversationProps) => {
                 <ActionIcon
                   className={styleClasses.sendButton}
                   onClick={() => void handleSubmit()}
-                  disabled={!prompt.trim() || isUploading || modelSelectionPending}
+                  disabled={!canExecuteModels || !prompt.trim() || isUploading || modelSelectionPending}
                   aria-label="Send question"
                   size={28}
                   radius={7}

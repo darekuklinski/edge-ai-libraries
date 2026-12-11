@@ -23,12 +23,117 @@ import client from "../../utils/client";
 import classes from "./SettingsPage.module.scss";
 import { SystemPromptsTab } from "./SystemPromptsTab";
 import { WebAccessTab } from "./WebAccessTab";
+import { AccessRoles } from "./AccessRoles";
+import { WebWriteAudit, WebWriteRequest, WebWriteRequests } from "./WebWriteAccess";
+import { PreferencesTab } from "./PreferencesTab";
+import { SystemTab } from "./SystemTab";
+import { ModelRecommendationsTab, type ModelRecommendation } from "./ModelRecommendationsTab";
 
 type SettingsPageProps = {
   onBack: () => void;
   isAdmin?: boolean;
   currentUserId?: number;
+  permissions?: string[];
 };
+
+type AccountProfile = {
+  first_name: string | null;
+  last_name: string | null;
+  email: string | null;
+};
+
+function AccountProfileTab() {
+  const [firstName, setFirstName] = useState("");
+  const [lastName, setLastName] = useState("");
+  const [email, setEmail] = useState("");
+  const [loading, setLoading] = useState(true);
+  const [loaded, setLoaded] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+  const [success, setSuccess] = useState("");
+
+  const applyProfile = (profile: AccountProfile) => {
+    setFirstName(profile.first_name ?? "");
+    setLastName(profile.last_name ?? "");
+    setEmail(profile.email ?? "");
+  };
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    setError("");
+    try {
+      const response = await client.get<AccountProfile>(`${AUTH_URL}/profile`);
+      applyProfile(response.data);
+      setLoaded(true);
+    } catch {
+      setLoaded(false);
+      setError("Could not load your account details. Please retry.");
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => { void load(); }, [load]);
+
+  const save = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    setError("");
+    setSuccess("");
+    setSaving(true);
+    try {
+      const response = await client.put<AccountProfile>(`${AUTH_URL}/profile`, {
+        first_name: firstName,
+        last_name: lastName,
+        email,
+      });
+      applyProfile(response.data);
+      setSuccess("Your account details have been saved.");
+    } catch {
+      setError("Could not save your account details. Please try again.");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <Stack maw={480} gap="md">
+      <Text c="dimmed" size="sm">These account details are optional.</Text>
+      {error && <Alert color="red">{error}{!loaded && !loading && (
+        <Button size="xs" variant="subtle" onClick={() => void load()}>Retry</Button>
+      )}</Alert>}
+      {success && <Alert color="green">{success}</Alert>}
+      {loading ? <Text size="sm">Loading account details…</Text> : loaded && (
+        <form onSubmit={save}>
+          <Stack gap="md">
+            <TextInput label="First name" autoComplete="given-name" maxLength={128} disabled={saving}
+              value={firstName} onChange={(event) => setFirstName(event.currentTarget.value)} />
+            <TextInput label="Surname" autoComplete="family-name" maxLength={128} disabled={saving}
+              value={lastName} onChange={(event) => setLastName(event.currentTarget.value)} />
+            <TextInput label="Email address" type="email" autoComplete="email" maxLength={254} disabled={saving}
+              value={email} onChange={(event) => setEmail(event.currentTarget.value)} />
+            <Group><Button type="submit" loading={saving}>Save account details</Button></Group>
+          </Stack>
+        </form>
+      )}
+    </Stack>
+  );
+}
+
+function AccountTab() {
+  const [section, setSection] = useState<string | null>("profile");
+  return (
+    <Tabs value={section} onChange={setSection}>
+      <Tabs.List aria-label="Account sections">
+        <Tabs.Tab value="profile">Profile</Tabs.Tab>
+        <Tabs.Tab value="password">Password</Tabs.Tab>
+        <Tabs.Tab value="web-write">Web Write access</Tabs.Tab>
+      </Tabs.List>
+      <Tabs.Panel value="profile" pt="md"><AccountProfileTab /></Tabs.Panel>
+      <Tabs.Panel value="password" pt="md"><ChangePasswordTab /></Tabs.Panel>
+      <Tabs.Panel value="web-write" pt="md">{section === "web-write" && <WebWriteRequest />}</Tabs.Panel>
+    </Tabs>
+  );
+}
 
 function ChangePasswordTab() {
   const [currentPassword, setCurrentPassword] = useState("");
@@ -118,7 +223,11 @@ function ChangePasswordTab() {
   );
 }
 
-function HuggingFaceTokenTab() {
+function HuggingFaceTokenTab({
+  onConfiguredChange,
+}: {
+  onConfiguredChange: (configured: boolean) => void;
+}) {
   const [token, setToken] = useState("");
   const [isConfigured, setIsConfigured] = useState(false);
   const [error, setError] = useState("");
@@ -133,6 +242,7 @@ function HuggingFaceTokenTab() {
         `${AUTH_URL}/huggingface-token`,
       );
       setIsConfigured(response.data.configured);
+      onConfiguredChange(response.data.configured);
     } catch (requestError) {
       if (axios.isAxiosError(requestError)) {
         const detail = requestError.response?.data?.detail;
@@ -147,7 +257,7 @@ function HuggingFaceTokenTab() {
     } finally {
       setIsLoading(false);
     }
-  }, []);
+  }, [onConfiguredChange]);
 
   useEffect(() => {
     void refreshStatus();
@@ -162,6 +272,7 @@ function HuggingFaceTokenTab() {
       await client.put(`${AUTH_URL}/huggingface-token`, { token });
       setToken("");
       setIsConfigured(true);
+      onConfiguredChange(true);
       setSuccess("Your Hugging Face token has been saved securely.");
     } catch (requestError) {
       if (axios.isAxiosError(requestError)) {
@@ -186,6 +297,7 @@ function HuggingFaceTokenTab() {
     try {
       await client.delete(`${AUTH_URL}/huggingface-token`);
       setIsConfigured(false);
+      onConfiguredChange(false);
       setToken("");
       setSuccess("Your saved Hugging Face token has been removed.");
     } catch (requestError) {
@@ -260,6 +372,8 @@ type ManagedAccount = {
 };
 
 function AdminManagementTab({ currentUserId }: { currentUserId?: number }) {
+  const [section, setSection] = useState<string | null>("users");
+  const [roleRevision, setRoleRevision] = useState(0);
   const [users, setUsers] = useState<ManagedAccount[]>([]);
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
@@ -336,14 +450,25 @@ function AdminManagementTab({ currentUserId }: { currentUserId?: number }) {
   };
 
   return (
-    <Stack gap="xl">
+    <Stack gap="md">
+      {error && <Alert color="red">{error}</Alert>}
+      {success && <Alert color="green">{success}</Alert>}
+      <Tabs value={section} onChange={setSection}>
+        <Tabs.List aria-label="Admin sections">
+          <Tabs.Tab value="users">User accounts</Tabs.Tab>
+          <Tabs.Tab value="roles">Access roles</Tabs.Tab>
+          <Tabs.Tab value="assign-roles">Assign user roles</Tabs.Tab>
+          <Tabs.Tab value="web-write-requests">Web Write requests</Tabs.Tab>
+          <Tabs.Tab value="web-write-audit">Web Write audit</Tabs.Tab>
+          <Tabs.Tab value="system">System</Tabs.Tab>
+          <Tabs.Tab value="create">Create admin</Tabs.Tab>
+        </Tabs.List>
+      <Tabs.Panel value="users" pt="md">
       <Stack gap="xs">
         <Title order={3}>User accounts</Title>
         <Text c="dimmed" size="sm">
           Admins can promote standard users or move administrators back to the standard group.
         </Text>
-        {error && <Alert color="red">{error}</Alert>}
-        {success && <Alert color="green">{success}</Alert>}
         {isLoading ? (
           <Text size="sm">Loading user accounts…</Text>
         ) : users.length === 0 ? (
@@ -384,7 +509,22 @@ function AdminManagementTab({ currentUserId }: { currentUserId?: number }) {
           </Table>
         )}
       </Stack>
+      </Tabs.Panel>
 
+      <AccessRoles key={roleRevision} users={users} />
+
+      <Tabs.Panel value="web-write-requests" pt="md">
+        {section === "web-write-requests" && <WebWriteRequests onReviewed={() => setRoleRevision((revision) => revision + 1)} />}
+      </Tabs.Panel>
+      <Tabs.Panel value="web-write-audit" pt="md">
+        {section === "web-write-audit" && <WebWriteAudit />}
+      </Tabs.Panel>
+
+      <Tabs.Panel value="system" pt="md">
+        {section === "system" && <SystemTab />}
+      </Tabs.Panel>
+
+      <Tabs.Panel value="create" pt="md">
       <Stack gap="xs">
         <Title order={3}>Create administrator account</Title>
         <Text c="dimmed" size="sm">
@@ -428,6 +568,8 @@ function AdminManagementTab({ currentUserId }: { currentUserId?: number }) {
           </Stack>
         </form>
       </Stack>
+      </Tabs.Panel>
+      </Tabs>
     </Stack>
   );
 }
@@ -439,6 +581,8 @@ type ManagedModel = {
   task: "llm" | "embedding" | "reranker";
   status: "queued" | "downloading" | "ready" | "failed" | "deleting";
   is_default: boolean;
+  is_decision_model: boolean;
+  backend: string | null;
   artifact_location: string | null;
   metadata: {
     device?: string;
@@ -449,13 +593,23 @@ type ManagedModel = {
   };
 };
 
-function ModelManagementTab({ isAdmin }: { isAdmin: boolean }) {
+type ModelDownloadRequest = {
+  model_name: string;
+  task: ManagedModel["task"];
+  device: "CPU" | "GPU" | "NPU";
+  precision: "int4" | "int8" | "fp16" | "fp32";
+  is_ovms: boolean;
+};
+
+function ModelManagementTab({ isAdmin, canWrite, canAdd }: { isAdmin: boolean; canWrite: boolean; canAdd: boolean }) {
   const [models, setModels] = useState<ManagedModel[]>([]);
   const [modelName, setModelName] = useState("");
-  const [task, setTask] = useState("llm");
-  const [device, setDevice] = useState("CPU");
-  const [precision, setPrecision] = useState("int8");
+  const [task, setTask] = useState<ModelDownloadRequest["task"]>("llm");
+  const [device, setDevice] = useState<ModelDownloadRequest["device"]>("CPU");
+  const [precision, setPrecision] = useState<ModelDownloadRequest["precision"]>("int8");
   const [isOvms, setIsOvms] = useState(true);
+  const [hasHuggingFaceToken, setHasHuggingFaceToken] = useState<boolean | null>(null);
+  const [submittingModelName, setSubmittingModelName] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [error, setError] = useState("");
@@ -463,6 +617,7 @@ function ModelManagementTab({ isAdmin }: { isAdmin: boolean }) {
   const [selectedFailure, setSelectedFailure] = useState<ManagedModel | null>(null);
   const [selectedRemoval, setSelectedRemoval] = useState<ManagedModel | null>(null);
   const [isRemoving, setIsRemoving] = useState(false);
+  const [isSavingDecisionModel, setIsSavingDecisionModel] = useState(false);
   const [dismissedNotifications, setDismissedNotifications] = useState<string[]>([]);
 
   const loadModels = useCallback(async () => {
@@ -494,36 +649,46 @@ function ModelManagementTab({ isAdmin }: { isAdmin: boolean }) {
     return () => window.clearInterval(timer);
   }, [loadModels]);
 
-  const submitModel = async (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
+  const requestModel = async (request: ModelDownloadRequest) => {
     setError("");
     setSuccess("");
     setIsSubmitting(true);
+    setSubmittingModelName(request.model_name);
     try {
-      await client.post(SETTINGS_MODELS_URL, {
-        model_name: modelName.trim(),
-        task,
-        device,
-        precision,
-        is_ovms: isOvms,
-      });
-      setSuccess(`A request to add ${modelName.trim()} was submitted.`);
-      setModelName("");
+      await client.post(SETTINGS_MODELS_URL, request);
+      setSuccess(`A request to add ${request.model_name} was submitted.`);
       await loadModels();
+      return true;
     } catch (requestError) {
+      let requestMessage: string;
       if (axios.isAxiosError(requestError)) {
         const detail = requestError.response?.data?.detail;
-        setError(
-          typeof detail === "string"
-            ? detail
-            : "Could not submit the model request. Please try again.",
-        );
+        requestMessage = typeof detail === "string"
+          ? detail
+          : "Could not submit the model request. Please try again.";
       } else {
-        setError("Could not submit the model request. Please try again.");
+        requestMessage = "Could not submit the model request. Please try again.";
       }
       await loadModels();
+      setError(requestMessage);
+      return false;
     } finally {
       setIsSubmitting(false);
+      setSubmittingModelName(null);
+    }
+  };
+
+  const submitModel = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    const submitted = await requestModel({
+      model_name: modelName.trim(),
+      task,
+      device,
+      precision,
+      is_ovms: isOvms,
+    });
+    if (submitted) {
+      setModelName("");
     }
   };
 
@@ -541,6 +706,32 @@ function ModelManagementTab({ isAdmin }: { isAdmin: boolean }) {
       } else {
         setError("Could not update the default model.");
       }
+    }
+  };
+
+  const setDecisionModel = async (model: ManagedModel | null) => {
+    setError("");
+    setSuccess("");
+    setIsSavingDecisionModel(true);
+    try {
+      await client.put(`${SETTINGS_MODELS_URL}/decision`, {
+        model_id: model?.id ?? null,
+      });
+      setSuccess(
+        model
+          ? `${model.display_name} will select context for answers.`
+          : "The decision model was cleared.",
+      );
+      await loadModels();
+    } catch (requestError) {
+      if (axios.isAxiosError(requestError)) {
+        const detail = requestError.response?.data?.detail;
+        setError(typeof detail === "string" ? detail : "Could not update the decision model.");
+      } else {
+        setError("Could not update the decision model.");
+      }
+    } finally {
+      setIsSavingDecisionModel(false);
     }
   };
 
@@ -622,9 +813,19 @@ function ModelManagementTab({ isAdmin }: { isAdmin: boolean }) {
                   <Table.Td>{model.is_default ? <Badge>Default</Badge> : "—"}</Table.Td>
                   <Table.Td>
                     <Group gap="xs" wrap="nowrap">
-                      {model.status === "ready" && !model.is_default && (
+                      {canWrite && model.status === "ready" && !model.is_default && (
                         <Button size="xs" variant="light" onClick={() => void makeDefault(model)}>
                           Set default
+                        </Button>
+                      )}
+                      {canWrite && model.task === "llm" && model.status === "ready" && model.backend === "ovms" && (
+                        <Button
+                          size="xs"
+                          variant={model.is_decision_model ? "filled" : "light"}
+                          loading={isSavingDecisionModel}
+                          onClick={() => void setDecisionModel(model.is_decision_model ? null : model)}
+                        >
+                          {model.is_decision_model ? "Clear decision model" : "Use for context selection"}
                         </Button>
                       )}
                       {isAdmin && model.artifact_location && (
@@ -632,10 +833,10 @@ function ModelManagementTab({ isAdmin }: { isAdmin: boolean }) {
                           size="xs"
                           variant="light"
                           color="red"
-                          disabled={model.status !== "ready" || model.is_default}
+                          disabled={model.status !== "ready" || model.is_default || model.is_decision_model}
                           onClick={() => setSelectedRemoval(model)}
                         >
-                          {model.is_default ? "Change default first" : "Remove"}
+                          {model.is_default ? "Change default first" : model.is_decision_model ? "Clear decision model first" : "Remove"}
                         </Button>
                       )}
                     </Group>
@@ -650,7 +851,20 @@ function ModelManagementTab({ isAdmin }: { isAdmin: boolean }) {
   );
 
   return (
-    <Stack gap="xl">
+    <Stack gap="md">
+      {error && <Alert color="red">{error}</Alert>}
+      {success && <Alert color="green">{success}</Alert>}
+      <Tabs defaultValue="llm">
+        <Tabs.List aria-label="Model sections">
+          <Tabs.Tab value="llm">LLM models</Tabs.Tab>
+          <Tabs.Tab value="embedding">Embedding models</Tabs.Tab>
+          <Tabs.Tab value="reranker">Reranker models</Tabs.Tab>
+          <Tabs.Tab value="recommendations">Recommendations</Tabs.Tab>
+          <Tabs.Tab value="huggingface">Hugging Face token</Tabs.Tab>
+          <Tabs.Tab value="notifications">Notifications{notifications.length > 0 ? ` (${notifications.length})` : ""}</Tabs.Tab>
+          {canAdd && <Tabs.Tab value="add">Add model</Tabs.Tab>}
+        </Tabs.List>
+      <Tabs.Panel value="notifications" pt="md">
       <Stack gap="xs">
         <Title order={3}>Model notifications</Title>
         {notifications.length === 0 ? (
@@ -686,29 +900,59 @@ function ModelManagementTab({ isAdmin }: { isAdmin: boolean }) {
           </Alert>
         ))}
       </Stack>
+      </Tabs.Panel>
 
+      <Tabs.Panel value="llm" pt="md">
       <Stack gap="xs">
         <Title order={3}>Available models</Title>
         <Text c="dimmed" size="sm">
-          Models are shared across users and listed from the OVMS model directory.
-          Changing the embedding default may require re-indexing existing documents.
+          Models are shared across users and listed from the OVMS model directory. An optional
+          decision model selects up to four relevant context documents when more are available.
+          Its response is validated as document indices only; it cannot execute code or tools.
         </Text>
-        {error && <Alert color="red">{error}</Alert>}
-        {success && <Alert color="green">{success}</Alert>}
         {isLoading ? (
           <Text size="sm">Loading model catalog…</Text>
         ) : (
-          <Stack gap="lg">
-            {modelTable("LLM", models.filter((model) => model.task === "llm"))}
-            {modelTable(
-              "Reranker / Embedding",
-              models.filter((model) => model.task === "reranker" || model.task === "embedding"),
-            )}
-          </Stack>
+          modelTable("LLM", models.filter((model) => model.task === "llm"))
         )}
       </Stack>
+      </Tabs.Panel>
 
-      <Stack gap="xs">
+      <Tabs.Panel value="embedding" pt="md">
+        <Stack gap="xs">
+          <Text c="dimmed" size="sm">Changing the embedding default may require re-indexing existing documents.</Text>
+          {isLoading ? <Text size="sm">Loading model catalog…</Text> :
+            modelTable("Embedding", models.filter((model) => model.task === "embedding"))}
+        </Stack>
+      </Tabs.Panel>
+      <Tabs.Panel value="reranker" pt="md">
+        {isLoading ? <Text size="sm">Loading model catalog…</Text> :
+          modelTable("Reranker", models.filter((model) => model.task === "reranker"))}
+      </Tabs.Panel>
+      <Tabs.Panel value="recommendations" pt="md">
+        <ModelRecommendationsTab
+          models={models}
+          hasHuggingFaceToken={hasHuggingFaceToken}
+          canAdd={canAdd}
+          modelsLoading={isLoading}
+          isSubmitting={isSubmitting}
+          submittingModelName={submittingModelName}
+          onDownload={(recommendation: ModelRecommendation) => {
+            void requestModel({
+              model_name: recommendation.modelName,
+              task: recommendation.task,
+              device: recommendation.device,
+              precision: recommendation.precision,
+              is_ovms: true,
+            });
+          }}
+        />
+      </Tabs.Panel>
+      <Tabs.Panel value="huggingface" pt="md">
+        <HuggingFaceTokenTab onConfiguredChange={setHasHuggingFaceToken} />
+      </Tabs.Panel>
+
+      {canAdd && <Tabs.Panel value="add" pt="md"><Stack gap="xs">
         <Title order={3}>Add a Hugging Face model</Title>
         <Text c="dimmed" size="sm">
           The model download service will download or convert the repository using the selected settings.
@@ -731,7 +975,11 @@ function ModelManagementTab({ isAdmin }: { isAdmin: boolean }) {
                 { value: "reranker", label: "Reranker" },
               ]}
               value={task}
-              onChange={(value) => value && setTask(value)}
+              onChange={(value) => {
+                if (value === "llm" || value === "embedding" || value === "reranker") {
+                  setTask(value);
+                }
+              }}
               allowDeselect={false}
             />
             <Group grow>
@@ -739,14 +987,22 @@ function ModelManagementTab({ isAdmin }: { isAdmin: boolean }) {
                 label="Device"
                 data={["CPU", "GPU", "NPU"]}
                 value={device}
-                onChange={(value) => value && setDevice(value)}
+                onChange={(value) => {
+                  if (value === "CPU" || value === "GPU" || value === "NPU") {
+                    setDevice(value);
+                  }
+                }}
                 allowDeselect={false}
               />
               <Select
                 label="Precision"
                 data={["int4", "int8", "fp16", "fp32"]}
                 value={precision}
-                onChange={(value) => value && setPrecision(value)}
+                onChange={(value) => {
+                  if (value === "int4" || value === "int8" || value === "fp16" || value === "fp32") {
+                    setPrecision(value);
+                  }
+                }}
                 allowDeselect={false}
               />
             </Group>
@@ -762,7 +1018,8 @@ function ModelManagementTab({ isAdmin }: { isAdmin: boolean }) {
             </Group>
           </Stack>
         </form>
-      </Stack>
+      </Stack></Tabs.Panel>}
+      </Tabs>
 
       <Modal
         opened={selectedFailure !== null}
@@ -807,41 +1064,45 @@ export function SettingsPage({
   onBack,
   isAdmin = false,
   currentUserId,
+  permissions,
 }: SettingsPageProps) {
+  const can = (permission: string) => isAdmin || permissions?.includes(permission) === true;
   const settingsTabs = [
     {
-      value: "password",
-      label: "Password",
-      panel: <ChangePasswordTab />,
+      value: "account",
+      label: "Account",
+      panel: <AccountTab />,
     },
     {
-      value: "huggingface",
-      label: "Hugging Face",
-      panel: <HuggingFaceTokenTab />,
+      value: "preferences",
+      label: "Preferences",
+      panel: <PreferencesTab />,
     },
-    {
+    ...(can("models.read") ? [{
       value: "models",
       label: "Models",
-      panel: <ModelManagementTab isAdmin={isAdmin} />,
-    },
-    {
+      panel: <ModelManagementTab isAdmin={isAdmin} canWrite={can("models.write")} canAdd={can("models.add")} />,
+    }] : []),
+    ...(can("web_access.read") ? [{
       value: "web-access",
       label: "Web access",
-      panel: <WebAccessTab />,
-    },
-    ...(isAdmin
+      panel: <WebAccessTab canAdd={can("web_access.add")} canRemove={can("web_access.remove")} />,
+    }] : []),
+    ...(can("system_prompt.read")
       ? [{
           value: "system-prompts",
           label: "System prompts",
-          panel: <SystemPromptsTab />,
-        }, {
+          panel: <SystemPromptsTab canWrite={can("system_prompt.write")} canAdd={can("system_prompt.add")} canRemove={can("system_prompt.remove")} canReadModels={can("models.read")} />,
+        }]
+      : []),
+    ...(isAdmin ? [{
           value: "admin",
           label: "Admin",
           panel: <AdminManagementTab currentUserId={currentUserId} />,
         }]
       : []),
   ];
-  const [activeTab, setActiveTab] = useState<string | null>("password");
+  const [activeTab, setActiveTab] = useState<string | null>("account");
 
   return (
     <main

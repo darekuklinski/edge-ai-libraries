@@ -12,6 +12,7 @@ def main() -> int:
     model_names = {
         os.environ["LLM_MODEL"],
         os.environ["EMBEDDING_MODEL_NAME"],
+        os.environ["RERANKER_MODEL"],
     }
     repository = Path(os.environ["MODEL_REPOSITORY_PATH"])
 

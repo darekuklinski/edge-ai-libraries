@@ -45,8 +45,20 @@ export const CONVERSATION_HISTORY_URL: string =
   import.meta.env.VITE_BACKEND_SERVICE_ENDPOINT + '/conversations';
 export const AUTH_URL: string =
   import.meta.env.VITE_BACKEND_SERVICE_ENDPOINT + '/auth';
+export const PREFERENCES_URL: string =
+  import.meta.env.VITE_BACKEND_SERVICE_ENDPOINT + '/auth/preferences';
 export const ADMIN_USERS_URL: string =
   import.meta.env.VITE_BACKEND_SERVICE_ENDPOINT + '/admin/users';
+export const SYSTEM_ADMIN_URL: string =
+  import.meta.env.VITE_BACKEND_SERVICE_ENDPOINT + '/admin/system';
+export const ADMIN_ROLES_URL: string =
+  import.meta.env.VITE_BACKEND_SERVICE_ENDPOINT + '/admin/access-roles';
+export const WEB_WRITE_REQUEST_URL: string =
+  import.meta.env.VITE_BACKEND_SERVICE_ENDPOINT + '/auth/web-write-request';
+export const ADMIN_WEB_WRITE_REQUESTS_URL: string =
+  import.meta.env.VITE_BACKEND_SERVICE_ENDPOINT + '/admin/web-write-requests';
+export const ADMIN_WEB_WRITE_AUDIT_URL: string =
+  import.meta.env.VITE_BACKEND_SERVICE_ENDPOINT + '/admin/web-write-audit';
 export const MAX_TOKENS: number =
   Number(import.meta.env.VITE_MAX_TOKENS) || 512;
 

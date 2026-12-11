@@ -115,7 +115,7 @@ run_privileged() {
 ensure_host_utilities() {
     local missing=false
     local utility
-    for utility in curl git timeout awk sed stat hostname base64 head od tr mktemp; do
+    for utility in curl git timeout awk sed stat hostname base64 head od tr mktemp openssl; do
         if ! command -v "$utility" >/dev/null 2>&1; then
             missing=true
             break
@@ -125,9 +125,9 @@ ensure_host_utilities() {
         return
     fi
     case "$package_manager" in
-        apt) install_packages curl git coreutils gawk sed hostname ;;
-        dnf) install_packages curl git coreutils gawk sed hostname ;;
-        pacman) install_packages curl git coreutils gawk sed inetutils ;;
+        apt) install_packages curl git coreutils gawk sed hostname openssl ;;
+        dnf) install_packages curl git coreutils gawk sed hostname openssl ;;
+        pacman) install_packages curl git coreutils gawk sed inetutils openssl ;;
     esac
 }
 
@@ -263,6 +263,12 @@ load_environment() {
     local token_encryption_key_override="${HF_TOKEN_ENCRYPTION_KEY:-}"
     local token_exchange_key_override="${MODEL_DOWNLOAD_TOKEN_EXCHANGE_KEY:-}"
     local model_download_token_override="${MODEL_DOWNLOAD_SERVICE_TOKEN:-}"
+    local maintenance_enabled_override="${SYSTEM_MAINTENANCE_ENABLED:-}"
+    local maintenance_token_override="${SYSTEM_MAINTENANCE_TOKEN:-}"
+    local maintenance_origin_override="${SYSTEM_ALLOWED_ORIGIN:-}"
+    local postgres_ui_override="${SYSTEM_POSTGRES_UI_URL:-}"
+    local podman_socket_override="${PODMAN_SOCKET:-}"
+    local project_name_override="${COMPOSE_PROJECT_NAME:-}"
     set +u
     set -a
     # .env is a shell environment file in this sample; only source a trusted local copy.
@@ -280,6 +286,12 @@ load_environment() {
     [[ -z "$token_encryption_key_override" ]] || HF_TOKEN_ENCRYPTION_KEY="$token_encryption_key_override"
     [[ -z "$token_exchange_key_override" ]] || MODEL_DOWNLOAD_TOKEN_EXCHANGE_KEY="$token_exchange_key_override"
     [[ -z "$model_download_token_override" ]] || MODEL_DOWNLOAD_SERVICE_TOKEN="$model_download_token_override"
+    [[ -z "$maintenance_enabled_override" ]] || SYSTEM_MAINTENANCE_ENABLED="$maintenance_enabled_override"
+    [[ -z "$maintenance_token_override" ]] || SYSTEM_MAINTENANCE_TOKEN="$maintenance_token_override"
+    [[ -z "$maintenance_origin_override" ]] || SYSTEM_ALLOWED_ORIGIN="$maintenance_origin_override"
+    [[ -z "$postgres_ui_override" ]] || SYSTEM_POSTGRES_UI_URL="$postgres_ui_override"
+    [[ -z "$podman_socket_override" ]] || PODMAN_SOCKET="$podman_socket_override"
+    [[ -z "$project_name_override" ]] || COMPOSE_PROJECT_NAME="$project_name_override"
 }
 
 persist_env_value() {
@@ -297,10 +309,7 @@ persist_env_value() {
             printf '%s\n' "$line" >> "$temporary"
         fi
     done < "$chatqna_dir/.env"
-    if [[ "$found" == false ]]; then
-        rm -f -- "$temporary"
-        die "Missing $name entry in .env."
-    fi
+    [[ "$found" == true ]] || printf '%s=%s\n' "$name" "$value" >> "$temporary"
     chmod 600 "$temporary"
     mv -- "$temporary" "$chatqna_dir/.env"
 }
@@ -377,10 +386,6 @@ configure_environment() {
     if [[ "${HUGGINGFACEHUB_API_TOKEN:-}" == replace-with-huggingface-token ]]; then
         HUGGINGFACEHUB_API_TOKEN=""
     fi
-    if [[ -z "${HUGGINGFACEHUB_API_TOKEN:-}" && -t 0 ]]; then
-        read -r -s -p "Hugging Face API token (optional; press Enter for public models): " HUGGINGFACEHUB_API_TOKEN
-        printf '\n'
-    fi
 
     local target_device="${DEVICE:-}"
     while [[ "$target_device" != CPU && "$target_device" != GPU ]]; do
@@ -424,6 +429,12 @@ configure_environment() {
     USER_GROUP_ID="$(id -g)"
     APP_SYSTEM_INFO="${APP_SYSTEM_INFO:-$(detect_system_info)}"
     RENDER_DEVICE_GID="${RENDER_DEVICE_GID:-0}"
+    METRICS_DEVICE_GROUP_ADD="$RENDER_DEVICE_GID"
+    NGINX_CERT_GROUP_ADD="$USER_GROUP_ID"
+    if [[ "$container_engine" == podman ]]; then
+        METRICS_DEVICE_GROUP_ADD=keep-groups
+        NGINX_CERT_GROUP_ADD=keep-groups
+    fi
     ALLOWED_HOSTS="${ALLOWED_HOSTS:-*}"
     REGISTRY="${REGISTRY:-intel/}"
     TAG="${TAG:-latest}"
@@ -465,16 +476,79 @@ configure_environment() {
     export LLM_MODEL EMBEDDING_MODEL_NAME RERANKER_MODEL RERANKER_BACKEND
     export OVMS_MODEL_LIFECYCLE_ENABLED OVMS_MODEL_IDLE_SECONDS
     export DEVICE WEIGHT_FORMAT HOST_UID USER_GROUP_ID APP_SYSTEM_INFO RENDER_DEVICE_GID
+    export METRICS_DEVICE_GROUP_ADD NGINX_CERT_GROUP_ADD
     export COMPOSE_PROFILES ENDPOINT_URL EMBEDDING_ENDPOINT_URL STARTUP_MODELS_CONFIG_HOST_PATH
     export ALLOWED_HOSTS REGISTRY TAG APP_METRICS_URL HOST_IP GETI_SERVER_SSL_VERIFY MODEL_PATH
 }
 
+configure_maintenance() {
+    local enabled="${SYSTEM_MAINTENANCE_ENABLED:-false}"
+    case "$enabled" in
+        true|false) ;;
+        *) die "SYSTEM_MAINTENANCE_ENABLED must be true or false." ;;
+    esac
+    SYSTEM_MAINTENANCE_ENABLED="$enabled"
+    export SYSTEM_MAINTENANCE_ENABLED
+    [[ "$enabled" == true ]] || return 0
+    [[ "$container_engine" == podman ]] ||
+        die "System maintenance currently requires rootless Podman; select CONTAINER_ENGINE=podman."
+
+    SYSTEM_PROJECT_NAME="${COMPOSE_PROJECT_NAME:-${chatqna_dir##*/}}"
+    SYSTEM_PROJECT_NAME="${SYSTEM_PROJECT_NAME,,}"
+    [[ "$SYSTEM_PROJECT_NAME" =~ ^[a-z0-9][a-z0-9_-]*$ ]] ||
+        die "COMPOSE_PROJECT_NAME must contain only lowercase letters, digits, underscores, and hyphens."
+    COMPOSE_PROJECT_NAME="$SYSTEM_PROJECT_NAME"
+
+    PODMAN_SOCKET="${PODMAN_SOCKET:-${XDG_RUNTIME_DIR:-/run/user/${HOST_UID}}/podman/podman.sock}"
+    if [[ ! -S "$PODMAN_SOCKET" ]] && command -v systemctl >/dev/null 2>&1; then
+        systemctl --user start podman.socket || true
+    fi
+    [[ -S "$PODMAN_SOCKET" ]] ||
+        die "Rootless Podman API socket not found at $PODMAN_SOCKET. Start podman.socket or set PODMAN_SOCKET."
+
+    SYSTEM_MAINTENANCE_TOKEN="${SYSTEM_MAINTENANCE_TOKEN:-}"
+    if [[ -z "$SYSTEM_MAINTENANCE_TOKEN" ]]; then
+        SYSTEM_MAINTENANCE_TOKEN="$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')"
+        persist_env_value SYSTEM_MAINTENANCE_TOKEN "$SYSTEM_MAINTENANCE_TOKEN"
+    fi
+    ((${#SYSTEM_MAINTENANCE_TOKEN} >= 32)) ||
+        die "SYSTEM_MAINTENANCE_TOKEN must contain at least 32 characters."
+    chmod 600 "$chatqna_dir/.env"
+
+    SYSTEM_ALLOWED_ORIGIN="${SYSTEM_ALLOWED_ORIGIN:-https://${HOST_IP}:8101}"
+    [[ "$SYSTEM_ALLOWED_ORIGIN" =~ ^https://[^/]+:8101$ ]] ||
+        die "SYSTEM_ALLOWED_ORIGIN must be the exact HTTPS browser origin on port 8101."
+    SYSTEM_POSTGRES_UI_URL="${SYSTEM_POSTGRES_UI_URL:-}"
+    export COMPOSE_PROJECT_NAME PODMAN_SOCKET SYSTEM_PROJECT_NAME
+    export SYSTEM_MAINTENANCE_TOKEN SYSTEM_ALLOWED_ORIGIN SYSTEM_POSTGRES_UI_URL
+    compose_command+=(
+        -f "$chatqna_dir/docker-compose.yaml"
+        -f "$chatqna_dir/docker-compose.maintenance.yaml"
+    )
+    printf 'System maintenance enabled with the rootless Podman socket; access is limited to this Compose project by the helper.\n'
+}
+
 start_application() {
-    local logs_command
+    local logs_command project_name
+    local -a stale_maintenance_containers=()
     cd "$chatqna_dir"
+    bash "$chatqna_dir/scripts/generate_self_signed_cert.sh"
     printf 'Building local Compose images before starting dependent services...\n'
     "${compose_command[@]}" --env-file "$chatqna_dir/.env" build
     "${compose_command[@]}" --env-file "$chatqna_dir/.env" up -d
+    if [[ "$container_engine" == podman && "$SYSTEM_MAINTENANCE_ENABLED" == false ]]; then
+        project_name="${COMPOSE_PROJECT_NAME:-${chatqna_dir##*/}}"
+        project_name="${project_name,,}"
+        mapfile -t stale_maintenance_containers < <(
+            "$container_engine" ps -aq \
+                --filter "label=io.podman.compose.project=$project_name" \
+                --filter "label=io.podman.compose.service=system-maintenance"
+        )
+        if ((${#stale_maintenance_containers[@]} > 0)); then
+            "$container_engine" rm -f "${stale_maintenance_containers[@]}"
+            printf 'Removed the disabled maintenance helper from this Compose project.\n'
+        fi
+    fi
     printf -v logs_command '%q ' \
         "${compose_command[@]}" --env-file "$chatqna_dir/.env" logs -f
     printf 'ChatQnA is starting. Follow logs with: %s\n' "${logs_command% }"
@@ -486,11 +560,12 @@ wait_for_chatqna_api() {
     project_name="${COMPOSE_PROJECT_NAME:-${chatqna_dir##*/}}"
     project_name="${project_name,,}"
     for ((attempt = 1; attempt <= 1800; attempt++)); do
-        response="$(curl -fsS --max-time 2 "http://${HOST_IP}:8101/v1/chatqna/health" 2>/dev/null || true)"
+        response="$(curl --cacert "$chatqna_dir/certs/chatqna.crt" -fsS --max-time 2 \
+            "https://${HOST_IP}:8101/v1/chatqna/health" 2>/dev/null || true)"
         if [[ "$response" == *'"status":"healthy"'* &&
               "$response" == *'LLM model server is ready to serve'* &&
               "$response" == *'Embedding model server is ready to serve'* ]]; then
-            printf 'ChatQnA is ready at http://%s:8101\n' "$HOST_IP"
+            printf 'ChatQnA is ready at https://%s:8101\n' "$HOST_IP"
             printf -v logs_command '%q ' \
                 "${compose_command[@]}" --env-file "$chatqna_dir/.env" logs -f
             printf 'View logs with: %s\n' "${logs_command% }"
@@ -502,6 +577,9 @@ wait_for_chatqna_api() {
             --format '{{.Names}} {{.Status}}' 2>/dev/null || true)"
         failed_services=""
         while IFS= read -r status_line; do
+            if [[ "$status_line" =~ ^chatqna-ovms-config-init[[:space:]]+Exited[[:space:]]+\(0\) ]]; then
+                continue
+            fi
             if [[ "$status_line" =~ [[:space:]](Exited|Dead|Restarting)([[:space:]]|$) ]]; then
                 failed_services+="${status_line}"$'\n'
             fi
@@ -540,6 +618,7 @@ main() {
     select_container_runtime
     warn_if_database_volume_exists
     configure_environment
+    configure_maintenance
     ensure_deployment_secrets
     start_application
     wait_for_chatqna_api

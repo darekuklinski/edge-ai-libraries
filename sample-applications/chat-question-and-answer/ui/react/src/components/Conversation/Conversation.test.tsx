@@ -12,8 +12,14 @@ import conversationReducer, {
 import { MessageRole } from "../../redux/Conversation/Conversation";
 import client from "../../utils/client";
 
+type MockFetchEventSourceOptions = {
+  body: string;
+  onopen: (response: Response) => Promise<void>;
+  onclose: () => void;
+};
+
 const { fetchEventSourceMock } = vi.hoisted(() => ({
-  fetchEventSourceMock: vi.fn(async (_url: string, options: any) => {
+  fetchEventSourceMock: vi.fn(async (_url: string, options: MockFetchEventSourceOptions) => {
     await options.onopen(
       new Response(null, {
         status: 200,

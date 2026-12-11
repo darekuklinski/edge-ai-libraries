@@ -71,7 +71,7 @@ describe("App inference status", () => {
     mocks.get.mockImplementation((url: string) => {
       if (url.endsWith("/auth/me")) {
         return Promise.resolve({
-          data: { id: 1, username: "admin" },
+          data: { id: 1, username: "admin", role: "admin", permissions: [] },
         });
       }
       if (url.endsWith("/health")) {

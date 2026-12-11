@@ -9,7 +9,7 @@ ENV PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=off \
     PIP_DISABLE_PIP_VERSION_CHECK=on \
     PIP_DEFAULT_TIMEOUT=100 \
-    POETRY_VERSION=1.8.3 \
+    POETRY_VERSION=2.4.3 \
     # Poetry installation location
     POETRY_HOME="/opt/poetry" \
     # Create the virtual environment dir .venv in the project's root
@@ -25,7 +25,8 @@ ENV PYTHONUNBUFFERED=1 \
 ENV PATH="$POETRY_HOME/bin:$VENV_PATH/bin:$PATH"
 
 # Upgrade pip and setuptools to the latest version to fix vuln
-RUN /usr/local/bin/pip install --upgrade pip setuptools wheel
+RUN /usr/local/bin/pip install --no-cache-dir --root-user-action=ignore \
+    --upgrade pip setuptools wheel
 
 # Create a non-root user
 RUN groupadd -g 1001 intelgai && \
@@ -41,9 +42,9 @@ RUN apt-get update && apt-get install --no-install-recommends -y curl build-esse
 RUN curl -sSL https://install.python-poetry.org | python -
 
 WORKDIR $SETUP_PATH
-COPY poetry.lock pyproject.toml ./
+COPY poetry.lock pyproject.toml README.md ./
 # Install runtime (prod) deps. Uses $POETRY_VIRTUALENVS_IN_PROJECT to create venv.
-RUN poetry install --no-dev && \
+RUN poetry install --only main --no-root && \
     rm -rf ~/.cache/pypoetry/* ~/.cache/pip/*
 
 

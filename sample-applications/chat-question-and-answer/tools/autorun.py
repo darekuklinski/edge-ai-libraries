@@ -74,7 +74,7 @@ def main():
     width, height = get_screen_resolution()
     local_ip = get_ip()
     chatgpt = open_browser("https://chatgpt.com", browser_name)
-    localai = open_browser(f"http://{local_ip}:8101", browser_name)
+    localai = open_browser(f"https://{local_ip}:8101", browser_name)
     half_width = width //2
     print(f"window: {browser_name}, x=0, y=0, width={half_width}, height={height}")
     set_window(driver=chatgpt, x=0, y=0, width=half_width, height=height)

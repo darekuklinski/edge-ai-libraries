@@ -54,13 +54,13 @@ export function ConversationSideBar({ onNewConversation }: ConversationContextPr
         dispatch(deleteConversation(conversationId))
     }
 
-    const conversationList = conversations?.map((curr: any) => (
+    const conversationList = conversations?.map((curr) => (
         <div
             className={contextStyles.contextListItem}
             data-active={selectedConversationId === curr.conversationId || undefined}
             onMouseEnter={() => setHoveredId(curr.conversationId)}
             onMouseLeave={() => setHoveredId(null)}
-            onClick={(event: any) => {
+            onClick={(event) => {
                 event.preventDefault()
                 if (editingId !== curr.conversationId) {
                     dispatch(setSelectedConversationId(curr.conversationId))
